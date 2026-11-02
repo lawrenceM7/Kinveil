@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import getpass
+import queue
+import threading
 from dataclasses import dataclass
 
 from .config import (
@@ -176,6 +178,7 @@ def _show_master_password_dialog(secrets: EncryptedSQLiteSecretStore) -> bool:
     root.attributes("-topmost", True)
     password = tk.StringVar()
     confirmation = tk.StringVar()
+    status = tk.StringVar()
     description = (
         "Create a master password to encrypt the local API key.\n"
         "This password is not stored and cannot be recovered."
@@ -190,18 +193,56 @@ def _show_master_password_dialog(secrets: EncryptedSQLiteSecretStore) -> bool:
     )
     password_entry = tk.Entry(root, textvariable=password, width=38, show="•")
     password_entry.grid(row=1, column=1, padx=(0, 18), pady=7)
+    entries = [password_entry]
     next_row = 2
     if creating:
         tk.Label(root, text="Confirm password", width=16, anchor="w").grid(
             row=2, column=0, padx=(18, 8), pady=7, sticky="w"
         )
-        tk.Entry(root, textvariable=confirmation, width=38, show="•").grid(
-            row=2, column=1, padx=(0, 18), pady=7
+        confirmation_entry = tk.Entry(
+            root, textvariable=confirmation, width=38, show="•"
         )
+        confirmation_entry.grid(row=2, column=1, padx=(0, 18), pady=7)
+        entries.append(confirmation_entry)
         next_row = 3
     unlocked: list[bool] = []
+    results: queue.Queue[Exception | None] = queue.Queue()
+    unlocking = False
+
+    tk.Label(root, textvariable=status, anchor="w").grid(
+        row=next_row, column=0, columnspan=2, padx=18, sticky="w"
+    )
+
+    def close() -> None:
+        if not unlocking:
+            root.destroy()
+
+    def finish_unlock() -> None:
+        nonlocal unlocking
+        try:
+            error = results.get_nowait()
+        except queue.Empty:
+            root.after(40, finish_unlock)
+            return
+        if error is None:
+            unlocked.append(True)
+            root.withdraw()
+            root.update_idletasks()
+            root.destroy()
+            return
+        unlocking = False
+        status.set("")
+        for entry in entries:
+            entry.configure(state="normal")
+        cancel_button.configure(state="normal")
+        submit_button.configure(state="normal")
+        messagebox.showerror("Could not unlock", str(error), parent=root)
+        password_entry.focus_set()
 
     def submit() -> None:
+        nonlocal unlocking
+        if unlocking:
+            return
         entered = password.get()
         if creating and entered != confirmation.get():
             messagebox.showerror(
@@ -217,27 +258,40 @@ def _show_master_password_dialog(secrets: EncryptedSQLiteSecretStore) -> bool:
                 parent=root,
             )
             return
-        try:
-            secrets.unlock(entered, create_if_missing=creating)
-        except InvalidMasterPasswordError as exc:
-            password.set("")
-            confirmation.set("")
-            messagebox.showerror("Could not unlock", str(exc), parent=root)
-            password_entry.focus_set()
-            return
         password.set("")
         confirmation.set("")
-        unlocked.append(True)
-        root.destroy()
+        unlocking = True
+        status.set("Encrypting local secrets…" if creating else "Unlocking…")
+        for entry in entries:
+            entry.configure(state="disabled")
+        cancel_button.configure(state="disabled")
+        submit_button.configure(state="disabled")
+
+        def unlock_in_background() -> None:
+            try:
+                secrets.unlock(entered, create_if_missing=creating)
+            except Exception as exc:
+                results.put(exc)
+            else:
+                results.put(None)
+
+        threading.Thread(
+            target=unlock_in_background,
+            name="kinveil-secret-unlock",
+            daemon=True,
+        ).start()
+        root.after(40, finish_unlock)
 
     buttons = tk.Frame(root)
-    buttons.grid(row=next_row, column=0, columnspan=2, pady=(9, 16))
-    tk.Button(buttons, text="Cancel", command=root.destroy, width=10).pack(side="left", padx=6)
-    tk.Button(buttons, text="Create" if creating else "Unlock", command=submit, width=10).pack(
-        side="left", padx=6
+    buttons.grid(row=next_row + 1, column=0, columnspan=2, pady=(9, 16))
+    cancel_button = tk.Button(buttons, text="Cancel", command=close, width=10)
+    cancel_button.pack(side="left", padx=6)
+    submit_button = tk.Button(
+        buttons, text="Create" if creating else "Unlock", command=submit, width=10
     )
+    submit_button.pack(side="left", padx=6)
     root.bind("<Return>", lambda _event: submit())
-    root.protocol("WM_DELETE_WINDOW", root.destroy)
+    root.protocol("WM_DELETE_WINDOW", close)
     root.eval("tk::PlaceWindow . center")
     password_entry.focus_set()
     root.mainloop()

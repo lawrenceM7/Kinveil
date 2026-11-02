@@ -20,6 +20,7 @@ fi
 readonly KINVEIL_MODEL_ROOT
 readonly VOICE_MODEL_DIR="${KINVEIL_MODEL_ROOT}/voice"
 readonly PARAFORMER_MODEL_DIR="${VOICE_MODEL_DIR}/sherpa-onnx-paraformer-zh-2024-03-09"
+readonly TTS_MODEL_DIR="${KINVEIL_MODEL_ROOT}/tts/kokoro-multi-lang-v1_0"
 readonly TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kinveil-models.XXXXXX")"
 
 cleanup() {
@@ -133,6 +134,32 @@ download_pyannote() {
   echo "[ready] ${destination}"
 }
 
+download_kokoro() {
+  if [[ -f "${TTS_MODEL_DIR}/model.onnx" ]] \
+    && [[ -f "${TTS_MODEL_DIR}/voices.bin" ]] \
+    && [[ -f "${TTS_MODEL_DIR}/tokens.txt" ]] \
+    && [[ -d "${TTS_MODEL_DIR}/espeak-ng-data" ]] \
+    && [[ -f "${TTS_MODEL_DIR}/lexicon-zh.txt" ]]; then
+    echo "[skip] Kokoro multilingual v1.0: ${TTS_MODEL_DIR}"
+    return
+  fi
+
+  local archive="${TEMP_DIR}/kokoro-multi-lang-v1_0.tar.bz2"
+  local extracted="${TEMP_DIR}/kokoro-extracted"
+  download_verified_file \
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_0.tar.bz2" \
+    "${archive}" \
+    "60703707bc05ccd48d60e1eb723f38b07d6e474795a0b6a588d7220400e0f7a4" \
+    "Kokoro multilingual v1.0"
+  mkdir -p "${extracted}" "$(dirname "${TTS_MODEL_DIR}")"
+  tar -xjf "${archive}" -C "${extracted}"
+  if [[ -d "${TTS_MODEL_DIR}" ]]; then
+    rm -r -- "${TTS_MODEL_DIR}"
+  fi
+  mv "${extracted}/kokoro-multi-lang-v1_0" "${TTS_MODEL_DIR}"
+  echo "[ready] ${TTS_MODEL_DIR}"
+}
+
 echo "Kinveil model directory: ${KINVEIL_MODEL_ROOT}"
 echo
 
@@ -165,6 +192,8 @@ download_verified_file \
   "6c0e3b35cece259829e6cb5b8d90d13db88f61ea3a2953d11898e4b2bfd7a2e2" \
   "Paraformer Chinese/English tokens"
 
+download_kokoro
+
 echo
-echo "All default visual and voice models are present."
-echo "Run Kinveil with: kinveil start --debug"
+echo "All default visual, voice, and speech models are present."
+echo "Run Kinveil with: kinveil start"

@@ -9,7 +9,11 @@ from kinveil.audio import (
     SherpaOnnxKokoroTTS,
     SherpaOnnxParaformerTranscriber,
     SherpaOnnxWhisperTranscriber,
+    SoundDeviceAudioPlayer,
+    SpeechOutputManager,
     Transcript,
+    install_kokoro_model,
+    kokoro_model_license_summary,
 )
 from kinveil.audio.voice import (
     ActiveSpeakerResult,
@@ -71,8 +75,16 @@ def build_parser() -> argparse.ArgumentParser:
     synthesize.add_argument("text", help="text to speak")
     synthesize.add_argument("--output", type=Path, required=True, help="output WAV path")
     synthesize.add_argument("--model-dir", type=Path, help="Kokoro model directory")
-    synthesize.add_argument("--voice-id", type=int, default=48)
+    synthesize.add_argument("--voice-id", type=int, default=47)
     synthesize.add_argument("--speed", type=float, default=1.0)
+    tts_setup = tts_commands.add_parser(
+        "setup-model", help="download the pinned multilingual Kokoro model"
+    )
+    tts_setup.add_argument(
+        "--accept-model-license",
+        action="store_true",
+        help="accept the Apache-2.0 Kokoro model package license",
+    )
 
     faces = commands.add_parser("faces", help="manage local face identities")
     face_commands = faces.add_subparsers(dest="face_command", required=True)
@@ -183,6 +195,15 @@ def _add_session_arguments(parser: argparse.ArgumentParser, *, include_debug: bo
         default="",
         help="Whisper fallback language code; Paraformer is fixed to Chinese/English",
     )
+    parser.add_argument("--output-device", help="speaker device index or name")
+    parser.add_argument("--tts-model-dir", type=Path, help="local Kokoro model directory")
+    parser.add_argument("--tts-voice-id", type=int, default=47)
+    parser.add_argument("--tts-speed", type=float, default=1.0)
+    parser.add_argument(
+        "--no-tts",
+        action="store_true",
+        help="print chat replies without synthesizing or playing speech",
+    )
     parser.add_argument(
         "--allow-local-sensing",
         action="store_true",
@@ -248,6 +269,18 @@ def main(argv: list[str] | None = None) -> int:
     container = AppContainer.build(settings)
 
     if args.command == "tts":
+        if args.tts_command == "setup-model":
+            if not args.accept_model_license:
+                print(kokoro_model_license_summary())
+                raise SystemExit(
+                    "review the license, then rerun with --accept-model-license"
+                )
+            installed = install_kokoro_model(
+                settings.tts_model_dir,
+                accept_model_license=True,
+            )
+            print(f"Installed {installed}")
+            return 0
         model_directory = args.model_dir or settings.tts_model_dir
         if not model_directory.is_dir():
             raise SystemExit(
@@ -338,19 +371,72 @@ def main(argv: list[str] | None = None) -> int:
             else None
         )
         device = int(args.device) if args.device and args.device.isdigit() else args.device
+        output_device = (
+            int(args.output_device)
+            if args.output_device and args.output_device.isdigit()
+            else args.output_device
+        )
+        speech_output = None
+        if configured is not None and not args.no_tts:
+            tts_model_directory = args.tts_model_dir or settings.tts_model_dir
+            if not tts_model_directory.is_dir():
+                raise SystemExit(
+                    "Kokoro TTS model is missing; run: kinveil tts setup-model "
+                    "--accept-model-license, pass --tts-model-dir, or use --no-tts"
+                )
+            speech_output = SpeechOutputManager(
+                SherpaOnnxKokoroTTS(
+                    tts_model_directory,
+                    default_voice_id=args.tts_voice_id,
+                    speed=args.tts_speed,
+                ),
+                SoundDeviceAudioPlayer(device=output_device),
+                on_error=lambda exc: print(f"[tts error] {exc}"),
+            )
         chat_runner = None
+        speech_streams = {}
         if configured is not None:
             model = OpenAICompatibleLanguageModel(configured.config, configured.api_key)
+
+            def handle_chat_delta(turn: UserTurn, delta: str) -> None:
+                if speech_output is None:
+                    return
+                stream = speech_streams.get(id(turn))
+                if stream is None:
+                    stream = speech_output.open_stream()
+                    speech_streams[id(turn)] = stream
+                stream.feed(delta)
+
+            def handle_chat_response(turn: UserTurn, text: str) -> None:
+                stream = speech_streams.pop(id(turn), None)
+                if stream is not None:
+                    stream.close()
+                    _print_chat_response(turn, text)
+                else:
+                    _handle_chat_response(turn, text, speech_output)
+
             chat_runner = BackgroundChatRunner(
                 ChatSession(model, container.llm_context, container.memories),
-                _print_chat_response,
+                handle_chat_response,
+                on_delta=handle_chat_delta,
             )
 
         def on_turn(turn: UserTurn) -> None:
+            if speech_output is not None and speech_output.is_likely_echo(turn.text):
+                if debug:
+                    print(f"[echo suppressed] {turn.text}")
+                return
             if debug:
                 _print_debug_turn(turn)
             if chat_runner is not None:
                 chat_runner.submit(turn)
+
+        def on_user_speech_start() -> None:
+            if speech_output is not None:
+                speech_output.interrupt()
+            speech_streams.clear()
+            if chat_runner is not None:
+                chat_runner.interrupt()
 
         try:
             AudioVisualSessionRunner(
@@ -364,6 +450,12 @@ def main(argv: list[str] | None = None) -> int:
                 microphone_device=device,
                 on_transcript=None,
                 on_turn=on_turn if needs_transcription else None,
+                on_user_speech_start=on_user_speech_start,
+                assistant_speaking=(
+                    (lambda: speech_output.echo_suppression_active)
+                    if speech_output is not None
+                    else None
+                ),
                 face_enrollment_handler=lambda track: _enroll_camera_visitor(presence, track),
                 auto_voice_enrollment=True,
                 show_transcript_overlay=not debug,
@@ -372,7 +464,9 @@ def main(argv: list[str] | None = None) -> int:
             print("\nStopped audio-visual session.")
         finally:
             if chat_runner is not None:
-                chat_runner.close(wait=True)
+                chat_runner.close(wait=False)
+            if speech_output is not None:
+                speech_output.close(wait=True)
         return 0
 
     if args.command == "voices":
@@ -597,6 +691,16 @@ def _print_debug_turn(turn: UserTurn) -> None:
 def _print_chat_response(turn: UserTurn, text: str) -> None:
     if text:
         print(f"[Kinveil → {turn.label}] {text}")
+
+
+def _handle_chat_response(
+    turn: UserTurn,
+    text: str,
+    speech_output: SpeechOutputManager | None,
+) -> None:
+    _print_chat_response(turn, text)
+    if text and not text.startswith("[chat error]") and speech_output is not None:
+        speech_output.speak(text)
 
 
 def _person_json(person: Person, pose_counts: dict[str, int] | None = None) -> dict[str, object]:

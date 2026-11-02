@@ -222,7 +222,7 @@ Final attributed user turns are sent to the model on a background queue so a
 network request cannot block camera or microphone processing. Confirmed people
 receive only their own bounded memory context; unknown or conflicting speakers
 receive neither persistent personal memory nor retained chat history. Replies
-currently appear in the terminal.
+appear in the terminal and are spoken locally when TTS is enabled.
 
 To additionally transcribe recognized speech and print speaker-attributed text
 to the terminal, use:
@@ -238,8 +238,10 @@ default Paraformer model at
 `models/voice/sherpa-onnx-paraformer-zh-2024-03-09`; pass
 `--paraformer-model-dir PATH` to use another directory. Existing Whisper models
 remain available through `--whisper-model-dir PATH`. Normal `kinveil start`
-loads the default ASR model for chat but only prints the assistant reply;
-`--debug` additionally prints speaker-attributed transcription diagnostics.
+loads the default ASR model for chat, prints the assistant reply, and speaks it
+through the local Kokoro model. `--debug` additionally prints
+speaker-attributed transcription diagnostics. Use `--no-tts` for text-only
+output.
 
 This session attributes speech only when visible mouth motion overlaps the
 detected speech interval. A known voice must agree with the recognized face.
@@ -273,19 +275,26 @@ The int8 Whisper Small encoder, decoder, and token file use roughly 375 MB.
 Transcripts remain in memory and appear as `Person: text`; this layer does not
 write raw audio or transcripts to disk.
 
-Kinveil also includes a reserved local text-to-speech backend for the
-Chinese/English Kokoro model through sherpa-onnx. Once a model directory is
-available, generate a WAV file with:
+Install the hash-pinned Apache-2.0 Chinese/English Kokoro model once:
+
+```bash
+kinveil tts setup-model --accept-model-license
+```
+
+`kinveil start` splits each LLM reply into sentences, synthesizes them on a
+background worker, and plays them in order. Synchronized user speech and mouth
+motion interrupt the active reply; playback audio is kept out of ASR to prevent
+self-response loops. A standalone WAV can still be generated with:
 
 ```bash
 kinveil tts synthesize "你好，我是 Kinveil。" \
   --model-dir /path/to/kokoro-multi-lang-v1_0 \
-  --voice-id 48 \
+  --voice-id 47 \
   --output ./reply.wav
 ```
 
 See [docs/audio-models.md](docs/audio-models.md) for model sizes, storage
-tradeoffs, and the planned real-time playback path.
+tradeoffs, playback, and interruption behavior.
 
 ## Continuous presence prototype
 

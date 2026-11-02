@@ -181,15 +181,16 @@ ONNX CPU 延迟需要在目标 Mac 上用相同录音测量。模型文件来源
 [Whisper Base](https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base) 和
 [Whisper Small](https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small)。
 
-## 8. Kokoro Multi-Lang v1.0（可选）
+## 8. Kokoro Multi-Lang v1.0
 
-- **状态：** Kinveil 已预留本地 TTS 接口，但当前需要手动下载并解压。
+- **状态：** `kinveil start` 的默认本地语音输出模型，可由安装命令自动下载和校验。
 - **用途：** 把 Kinveil 生成的文字回复转换成语音 WAV 文件，支持中文、英文和混合文本。
 - **下载压缩包：** [kokoro-multi-lang-v1_0.tar.bz2](https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-multi-lang-v1_0.tar.bz2)
 - **上游模型：** [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M)
 - **默认目录：** `~/Library/Application Support/Kinveil/models/tts/kokoro-multi-lang-v1_0/`
 - **解压后大小：** 约 350 MB。
 - **许可证：** Apache-2.0；同时应保留模型包中的数据来源和第三方许可证声明。
+- **压缩包 SHA-256：** `60703707bc05ccd48d60e1eb723f38b07d6e474795a0b6a588d7220400e0f7a4`
 
 主要文件：
 
@@ -200,14 +201,15 @@ ONNX CPU 延迟需要在目标 Mac 上用相同录音测量。模型文件来源
 | `lexicon-*.txt` | 中英文发音词典 | 约 14 MB |
 | `tokens.txt`、`espeak-ng-data/` 等 | 音素和文本规范化资源 | 少量 |
 
-该模型包含 53 种声音风格。中文女声 ID 为 45–48，中文男声 ID 为 49–52；Kinveil 当前默认使用 `voice-id 48`。
+该模型包含 53 种声音风格。中文女声 ID 为 45–48，中文男声 ID 为 49–52；Kinveil 当前默认使用更自然的 `zf_xiaoxiao`（`voice-id 47`）。
 
 示例：
 
 ```bash
+kinveil tts setup-model --accept-model-license
 kinveil tts synthesize "你好，我是 Kinveil。" \
   --model-dir "$HOME/Library/Application Support/Kinveil/models/tts/kokoro-multi-lang-v1_0" \
-  --voice-id 48 \
+  --voice-id 47 \
   --output reply.wav
 ```
 
@@ -217,4 +219,4 @@ kinveil tts synthesize "你好，我是 Kinveil。" \
 - 用户的人脸向量、声纹向量和身份数据库位于 Kinveil 数据目录，而不是模型目录。
 - 模型、数据库、录音、截图和生成音频都不应提交到公开仓库。
 - 下载预训练权重不等于自动取得商业使用权；发布产品前应逐项复核模型许可证及训练数据限制。
-- 自动下载的模型使用固定下载地址和 SHA-256，或固定模型版本；Kokoro 等手动模型目前需要使用者自行记录下载版本。
+- 自动下载的模型使用固定下载地址和 SHA-256，或固定模型版本。

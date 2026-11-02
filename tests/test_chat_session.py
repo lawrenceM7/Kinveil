@@ -1,7 +1,15 @@
 from __future__ import annotations
 
+import threading
+
 from kinveil.audio.voice import UserTurn
-from kinveil.llm import BoundedContextBuilder, ChatSession, ContextLimits, LLMResponse
+from kinveil.llm import (
+    BackgroundChatRunner,
+    BoundedContextBuilder,
+    ChatSession,
+    ContextLimits,
+    LLMResponse,
+)
 from kinveil.memory import MemoryContext
 
 
@@ -75,3 +83,38 @@ def test_unknown_speakers_receive_no_memory_or_retained_history() -> None:
 
     assert memories.calls == []
     assert "陌生人一" not in [message.content for message in model.requests[1].messages]
+
+
+def test_interrupted_background_reply_is_not_delivered() -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    class BlockingModel(RecordingModel):
+        def complete(self, request):
+            self.requests.append(request)
+            started.set()
+            assert release.wait(1.0)
+            return LLMResponse("不应该播放")
+
+    _, _, memories = _session()
+    model = BlockingModel()
+    context = BoundedContextBuilder(
+        ContextLimits(
+            maximum_context_tokens=1000,
+            reserved_output_tokens=200,
+            maximum_memory_tokens=200,
+        )
+    )
+    delivered = []
+    runner = BackgroundChatRunner(
+        ChatSession(model, context, memories),
+        lambda turn, text: delivered.append((turn, text)),
+    )
+    runner.submit(_turn())
+    assert started.wait(1.0)
+
+    runner.interrupt()
+    release.set()
+    runner.close(wait=True)
+
+    assert delivered == []

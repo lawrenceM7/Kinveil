@@ -37,7 +37,11 @@ class ChatSession:
         self._history: dict[str, list[ChatMessage]] = defaultdict(list)
         self._lock = Lock()
 
-    def respond(self, turn: UserTurn) -> str:
+    def respond(
+        self,
+        turn: UserTurn,
+        on_delta: Callable[[str], None] | None = None,
+    ) -> str:
         confirmed = turn.person_id is not None and turn.identity_status == "confirmed"
         session_key = turn.person_id if confirmed else None
         memory_context = None
@@ -52,31 +56,74 @@ class ChatSession:
             current_user=ChatMessage("user", turn.text),
             memory_context=memory_context,
         )
-        response = self.model.complete(bounded.request)
-        if not response.text and response.tool_calls:
+        stream = getattr(self.model, "stream", None)
+        if on_delta is not None and callable(stream):
+            parts: list[str] = []
+            for delta in stream(bounded.request):
+                parts.append(delta)
+                on_delta(delta)
+            response_text = "".join(parts).strip()
+            response = None
+        else:
+            response = self.model.complete(bounded.request)
+            response_text = response.text
+        if response is not None and not response.text and response.tool_calls:
             return ""
         if session_key is not None:
             with self._lock:
                 conversation = self._history[session_key]
                 conversation.extend(
-                    (ChatMessage("user", turn.text), ChatMessage("assistant", response.text))
+                    (ChatMessage("user", turn.text), ChatMessage("assistant", response_text))
                 )
                 del conversation[:-self.maximum_history_messages]
-        return response.text
+        return response_text
 
 
 class BackgroundChatRunner:
     """Serializes model calls off the real-time audio/video loop."""
 
-    def __init__(self, session: ChatSession, on_response: Callable[[UserTurn, str], None]) -> None:
+    def __init__(
+        self,
+        session: ChatSession,
+        on_response: Callable[[UserTurn, str], None],
+        on_delta: Callable[[UserTurn, str], None] | None = None,
+    ) -> None:
         self.session = session
         self.on_response = on_response
+        self.on_delta = on_delta
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kinveil-chat")
+        self._lock = Lock()
+        self._generation = 0
+        self._closed = False
+        self._futures: set[Future[str]] = set()
 
     def submit(self, turn: UserTurn) -> Future[str]:
-        future = self._executor.submit(self.session.respond, turn)
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("background chat runner is closed")
+            generation = self._generation
+
+            def forward_delta(delta: str) -> None:
+                with self._lock:
+                    current = not self._closed and generation == self._generation
+                if not current:
+                    raise _ChatInterrupted
+                if self.on_delta is not None:
+                    self.on_delta(turn, delta)
+
+            future = self._executor.submit(
+                self.session.respond,
+                turn,
+                forward_delta if self.on_delta is not None else None,
+            )
+            self._futures.add(future)
 
         def completed(result: Future[str]) -> None:
+            with self._lock:
+                self._futures.discard(result)
+                current = not self._closed and generation == self._generation
+            if not current or result.cancelled():
+                return
             try:
                 text = result.result()
             except Exception as exc:
@@ -87,7 +134,20 @@ class BackgroundChatRunner:
         future.add_done_callback(completed)
         return future
 
+    def interrupt(self) -> None:
+        with self._lock:
+            self._generation += 1
+            for future in tuple(self._futures):
+                future.cancel()
+
     def close(self, *, wait: bool = True) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._generation += 1
+            for future in tuple(self._futures):
+                future.cancel()
         self._executor.shutdown(wait=wait, cancel_futures=not wait)
 
     def __enter__(self) -> BackgroundChatRunner:
@@ -95,3 +155,7 @@ class BackgroundChatRunner:
 
     def __exit__(self, *args: object) -> None:
         self.close()
+
+
+class _ChatInterrupted(Exception):
+    pass

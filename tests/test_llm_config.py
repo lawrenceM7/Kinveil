@@ -146,3 +146,37 @@ def test_openai_compatible_client_builds_request(monkeypatch) -> None:
     assert captured["payload"]["model"] == "example-chat"
     assert captured["payload"]["messages"] == [{"role": "user", "content": "hello"}]
     assert captured["timeout"] == 10.0
+
+
+def test_openai_compatible_client_streams_text_deltas(monkeypatch) -> None:
+    captured = {}
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def __iter__(self):
+            return iter(
+                (
+                    b'data: {"choices":[{"delta":{"content":"\xe4\xbd\xa0\xe5\xa5\xbd"}}]}\n',
+                    b'data: {"choices":[{"delta":{"content":"\xe3\x80\x82"}}]}\n',
+                    b"data: [DONE]\n",
+                )
+            )
+
+    def fake_urlopen(request, timeout):
+        captured["payload"] = json.loads(request.data)
+        captured["accept"] = request.headers["Accept"]
+        return Response()
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    model = OpenAICompatibleLanguageModel(_config(), "secret")
+
+    chunks = tuple(model.stream(LLMRequest((ChatMessage("user", "hello"),))))
+
+    assert chunks == ("你好", "。")
+    assert captured["payload"]["stream"] is True
+    assert captured["accept"] == "text/event-stream"

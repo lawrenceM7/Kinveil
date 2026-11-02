@@ -75,6 +75,25 @@ class MouthMotionAnalyzer:
     def history(self) -> tuple[MouthMotion, ...]:
         return tuple(self._history)
 
+    def has_recent_visible_activity(
+        self,
+        now: float,
+        *,
+        window_seconds: float = 0.45,
+        threshold: float = 0.012,
+        minimum_observations: int = 2,
+    ) -> bool:
+        cutoff = now - window_seconds
+        counts: dict[str, int] = defaultdict(int)
+        for motion in reversed(self._history):
+            if motion.observed_at < cutoff:
+                break
+            if motion.visible and motion.score >= threshold:
+                counts[motion.face_track_id] += 1
+                if counts[motion.face_track_id] >= minimum_observations:
+                    return True
+        return False
+
     def _expire(self, now: float) -> None:
         cutoff = now - self.history_seconds
         while self._history and self._history[0].observed_at < cutoff:

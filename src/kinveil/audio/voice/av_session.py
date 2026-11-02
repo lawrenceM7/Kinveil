@@ -49,6 +49,38 @@ class _QueuedSpeechSegment:
     ended_at: float
 
 
+class _PlaybackEchoGate:
+    """Drop VAD segments caused by playback unless visible user speech interrupts it."""
+
+    def __init__(self) -> None:
+        self._suppress_current_segment = False
+
+    def observe(
+        self,
+        *,
+        speech_detected: bool,
+        assistant_speaking: bool,
+        user_confirmed: bool,
+    ) -> None:
+        if speech_detected and assistant_speaking:
+            self._suppress_current_segment = True
+        if user_confirmed:
+            self._suppress_current_segment = False
+
+    def should_forward_segment(self) -> bool:
+        forward = not self._suppress_current_segment
+        self._suppress_current_segment = False
+        return forward
+
+
+def _is_attributed_user_segment(
+    result: ActiveSpeakerResult,
+    transcript: Transcript | None,
+) -> bool:
+    """Only accepted audiovisual attribution may advance the user turn state."""
+    return bool(result.accepted and transcript is not None and transcript.text.strip())
+
+
 class AudioVisualSessionRunner:
     """Run camera presence, VAD, voice identity, and lip synchronization together."""
 
@@ -67,6 +99,8 @@ class AudioVisualSessionRunner:
         window_title: str = "Kinveil Audio-Visual Presence",
         on_transcript: Callable[[ActiveSpeakerResult, Transcript], None] | None = None,
         on_turn: Callable[[UserTurn], None] | None = None,
+        on_user_speech_start: Callable[[], None] | None = None,
+        assistant_speaking: Callable[[], bool] | None = None,
         face_enrollment_handler: Callable[[TrackSnapshot], str | None] | None = None,
         face_enrollment_observations: int = 4,
         auto_voice_enrollment: bool = False,
@@ -89,6 +123,8 @@ class AudioVisualSessionRunner:
         self.window_title = window_title
         self.on_transcript = on_transcript
         self.on_turn = on_turn
+        self.on_user_speech_start = on_user_speech_start
+        self.assistant_speaking = assistant_speaking or (lambda: False)
         self.face_enrollment_handler = face_enrollment_handler
         self.face_enrollment_observations = face_enrollment_observations
         self.auto_voice_enrollment = auto_voice_enrollment
@@ -99,6 +135,9 @@ class AudioVisualSessionRunner:
         self._events: queue.Queue[_VoiceEvent | Exception] = queue.Queue()
         self._segments: queue.Queue[_QueuedSpeechSegment] = queue.Queue(maxsize=4)
         self._stop = threading.Event()
+        self._microphone_speech_active = threading.Event()
+        self._confirmed_user_speech = threading.Event()
+        self._interruption_reported = False
         self._voice_face_agreement: dict[tuple[str, str], int] = {}
         self.turns = UserTurnStateMachine()
 
@@ -143,6 +182,25 @@ class AudioVisualSessionRunner:
                         if pending_enrollment is not None:
                             prompted_tracks.add(pending_enrollment.track_id)
                 self.motion.observe(frame, faces, observed_at=now)
+                microphone_speech = self._microphone_speech_active.is_set()
+                playback_guarded = self.assistant_speaking()
+                visible_user_speech = self.motion.has_recent_visible_activity(
+                    now,
+                    window_seconds=0.65 if playback_guarded else 0.45,
+                    threshold=0.022 if playback_guarded else 0.012,
+                    minimum_observations=4 if playback_guarded else 2,
+                )
+                if (
+                    microphone_speech
+                    and not self._interruption_reported
+                    and visible_user_speech
+                ):
+                    self._confirmed_user_speech.set()
+                    if self.on_user_speech_start is not None:
+                        self.on_user_speech_start()
+                    self._interruption_reported = True
+                elif not microphone_speech:
+                    self._interruption_reported = False
                 event = self._latest_voice_event()
                 if isinstance(event, Exception):
                     raise event
@@ -253,7 +311,8 @@ class AudioVisualSessionRunner:
     ) -> tuple[UserTurn, ...]:
         ready: list[UserTurn] = []
         for result, transcript in active:
-            if transcript is not None and transcript.text:
+            if _is_attributed_user_segment(result, transcript):
+                assert transcript is not None
                 ready.extend(
                     self.turns.ingest(
                         result,
@@ -299,14 +358,31 @@ class AudioVisualSessionRunner:
                 device=self.microphone_device,
             ) as stream:
                 stream_started_at = monotonic()
+                echo_gate = _PlaybackEchoGate()
                 while not self._stop.is_set():
                     samples, _overflowed = stream.read(block_size)
                     segments = self.segmenter.accept(samples)
-                    self.turns.observe_speech(
-                        bool(getattr(self.segmenter, "speech_detected", False))
+                    speech_detected = bool(
+                        getattr(self.segmenter, "speech_detected", False)
+                    )
+                    if speech_detected:
+                        self._microphone_speech_active.set()
+                    else:
+                        self._microphone_speech_active.clear()
+                    self.turns.observe_speech(speech_detected)
+                    echo_gate.observe(
+                        speech_detected=speech_detected,
+                        assistant_speaking=self.assistant_speaking(),
+                        user_confirmed=self._confirmed_user_speech.is_set(),
+                    )
+                    forward_segments = (
+                        echo_gate.should_forward_segment() if segments else False
                     )
                     for segment in segments:
-                        self._queue_segment(segment, stream_started_at)
+                        if forward_segments:
+                            self._queue_segment(segment, stream_started_at)
+                    if segments:
+                        self._confirmed_user_speech.clear()
         except Exception as exc:
             self._events.put(exc)
 

@@ -159,3 +159,11 @@ def test_mouth_motion_analyzer_uses_only_face_mouth_region():
 
     assert first.score == 0.0
     assert second.score > 0.1
+    analyzer._history.extend(
+        (
+            MouthMotion("face-1", "person-1", "Alice", 1.15, 0.03, True),
+            MouthMotion("face-1", "person-1", "Alice", 1.20, 0.04, True),
+        )
+    )
+    assert analyzer.has_recent_visible_activity(1.25)
+    assert not analyzer.has_recent_visible_activity(2.0)
