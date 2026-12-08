@@ -1,5 +1,10 @@
 from kinveil.audio import Transcript
-from kinveil.audio.voice import ActiveSpeakerResult, TurnState, UserTurnStateMachine
+from kinveil.audio.voice import (
+    ActiveSpeakerResult,
+    MultiSpeakerTurnStateMachine,
+    TurnState,
+    UserTurnStateMachine,
+)
 
 
 def result(person_id="person-1", label="Alice", *, accepted=True):
@@ -92,3 +97,36 @@ def test_repeated_overlap_is_removed_when_segments_are_joined():
     (turn,) = turns.flush()
 
     assert turn.text == "我们讨论一下这个问题"
+
+
+def test_simultaneous_speakers_finalize_as_independent_turns():
+    turns = MultiSpeakerTurnStateMachine(normal_pause_seconds=0.65)
+    alice = ActiveSpeakerResult(
+        None,
+        "Speaker A",
+        True,
+        "audio-only",
+        None,
+        "voice-a",
+        0.0,
+        "speaker:a",
+    )
+    bob = ActiveSpeakerResult(
+        None,
+        "Speaker B",
+        True,
+        "audio-only",
+        None,
+        "voice-b",
+        0.0,
+        "speaker:b",
+    )
+
+    turns.ingest(alice, transcript("我赞成这个方案"), started_at=1.0, ended_at=2.0)
+    turns.ingest(bob, transcript("我担心响应延迟"), started_at=1.2, ended_at=2.1)
+    ready = turns.poll(2.8)
+
+    assert [(turn.subject_ref, turn.text) for turn in ready] == [
+        ("speaker:a", "我赞成这个方案"),
+        ("speaker:b", "我担心响应延迟"),
+    ]

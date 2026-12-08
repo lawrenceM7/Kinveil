@@ -13,6 +13,7 @@ from .models import SpeakerTrackSnapshot, VoiceMatch
 from .overlap import OverlapDetection, PyannoteOverlapDetector
 from .recognizer import VoiceRecognizer
 from .separation import (
+    ContinuousSpeechSeparator,
     SeparatedSources,
     SpeechBrainSepFormerSeparator,
     SpeechSeparator,
@@ -20,17 +21,29 @@ from .separation import (
 )
 from .sherpa_backend import SherpaOnnxVoiceBackend
 from .store import VoiceStore
-from .turns import TurnState, UserTurn, UserTurnStateMachine
+from .streaming import (
+    RollingSpeechBuffer,
+    RollingSpeechWindow,
+    StreamingPreviewProcessor,
+    StreamingTranscriptUpdate,
+    TranscriptPhase,
+    TranscriptStabilizer,
+)
+from .turns import MultiSpeakerTurnStateMachine, TurnState, UserTurn, UserTurnStateMachine
 
 __all__ = [
     "ActiveSpeakerResult",
     "AdaptivePauseSegmenter",
     "AudioVisualSessionRunner",
     "AudioVisualSpeakerResolver",
+    "ContinuousSpeechSeparator",
     "MicrophoneVoiceRunner",
     "MouthMotionAnalyzer",
+    "MultiSpeakerTurnStateMachine",
     "OverlapDetection",
     "PyannoteOverlapDetector",
+    "RollingSpeechBuffer",
+    "RollingSpeechWindow",
     "SherpaOnnxVoiceBackend",
     "SherpaVadSegmenter",
     "SpeechSegment",
@@ -38,7 +51,11 @@ __all__ = [
     "SeparatedSources",
     "SpeechBrainSepFormerSeparator",
     "SpeechSeparator",
+    "StreamingPreviewProcessor",
+    "StreamingTranscriptUpdate",
     "TurnState",
+    "TranscriptPhase",
+    "TranscriptStabilizer",
     "UserTurn",
     "UserTurnStateMachine",
     "VoiceEmbeddingBackend",

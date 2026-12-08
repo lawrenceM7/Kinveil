@@ -30,6 +30,7 @@ class UserTurn:
     audio_rms: float | None
     lip_score: float
     attribution_reasons: tuple[str, ...]
+    subject_ref: str | None = None
 
 
 @dataclass(frozen=True)
@@ -115,28 +116,47 @@ class UserTurnStateMachine:
         gap = incoming.started_at - previous.ended_at
         if gap > self.maximum_join_gap_seconds:
             return False
-        previous_id = previous.result.person_id if previous.result.accepted else None
-        incoming_id = incoming.result.person_id if incoming.result.accepted else None
+        previous_id = (
+            previous.result.subject_ref or previous.result.person_id
+            if previous.result.accepted
+            else None
+        )
+        incoming_id = (
+            incoming.result.subject_ref or incoming.result.person_id
+            if incoming.result.accepted
+            else None
+        )
         return previous_id is None or incoming_id is None or previous_id == incoming_id
 
     def _finalize_locked(self) -> UserTurn:
         self.state = TurnState.FINALIZING
         segments = tuple(self._segments)
         self._segments.clear()
-        known = [
+        attributed = [
             item.result
             for item in segments
-            if item.result.accepted and item.result.person_id is not None
+            if item.result.accepted
+            and (item.result.subject_ref is not None or item.result.person_id is not None)
         ]
-        person_ids = {item.person_id for item in known}
-        if len(person_ids) == 1:
-            person_id = known[-1].person_id
-            label = known[-1].label
-            identity_status = "confirmed" if len(known) == len(segments) else "partial"
+        subject_refs = {
+            item.subject_ref or f"person:{item.person_id}" for item in attributed
+        }
+        if len(subject_refs) == 1:
+            subject_ref = attributed[-1].subject_ref or f"person:{attributed[-1].person_id}"
+            person_ids = {item.person_id for item in attributed if item.person_id is not None}
+            person_id = next(iter(person_ids)) if len(person_ids) == 1 else None
+            label = attributed[-1].label
+            if person_id is not None and len(attributed) == len(segments):
+                identity_status = "confirmed"
+            elif person_id is None and len(attributed) == len(segments):
+                identity_status = "transient"
+            else:
+                identity_status = "partial"
         else:
+            subject_ref = None
             person_id = None
             label = "Unknown speaker"
-            identity_status = "unknown" if not person_ids else "conflict"
+            identity_status = "unknown" if not subject_refs else "conflict"
         durations = [
             item.transcript.audio_duration
             for item in segments
@@ -167,9 +187,69 @@ class UserTurnStateMachine:
             audio_rms=(float(sum(rms_values) / len(rms_values)) if rms_values else None),
             lip_score=max(item.result.lip_score for item in segments),
             attribution_reasons=tuple(dict.fromkeys(item.result.reason for item in segments)),
+            subject_ref=subject_ref,
         )
         self.state = TurnState.SPEAKING if self._speech_active else TurnState.LISTENING
         return turn
+
+
+class MultiSpeakerTurnStateMachine:
+    """Keep independent continuation and finalization state for each speaker."""
+
+    def __init__(self, **turn_options: float) -> None:
+        self.turn_options = turn_options
+        self._machines: dict[str, UserTurnStateMachine] = {}
+        self._speech_active = False
+
+    @property
+    def state(self) -> TurnState:
+        states = {machine.state for machine in self._machines.values()}
+        for state in (
+            TurnState.SPEAKING,
+            TurnState.FINALIZING,
+            TurnState.WAITING_CONTINUATION,
+        ):
+            if state in states:
+                return state
+        return TurnState.LISTENING
+
+    def observe_speech(self, active: bool) -> None:
+        self._speech_active = active
+        for machine in self._machines.values():
+            machine.observe_speech(active)
+
+    def ingest(
+        self,
+        result: ActiveSpeakerResult,
+        transcript: Transcript,
+        *,
+        started_at: float,
+        ended_at: float,
+    ) -> tuple[UserTurn, ...]:
+        key = (
+            result.subject_ref
+            or (f"person:{result.person_id}" if result.person_id else None)
+            or f"speaker:{result.voice_track_id}"
+        )
+        machine = self._machines.get(key)
+        if machine is None:
+            machine = UserTurnStateMachine(**self.turn_options)
+            machine.observe_speech(self._speech_active)
+            self._machines[key] = machine
+        return machine.ingest(
+            result,
+            transcript,
+            started_at=started_at,
+            ended_at=ended_at,
+        )
+
+    def poll(self, now: float) -> tuple[UserTurn, ...]:
+        ready = [turn for machine in self._machines.values() for turn in machine.poll(now)]
+        return tuple(sorted(ready, key=lambda turn: (turn.started_at, turn.subject_ref or "")))
+
+    def flush(self) -> tuple[UserTurn, ...]:
+        ready = [turn for machine in self._machines.values() for turn in machine.flush()]
+        return tuple(sorted(ready, key=lambda turn: (turn.started_at, turn.subject_ref or "")))
 
 
 def _looks_incomplete(text: str) -> bool:

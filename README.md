@@ -117,6 +117,8 @@ By default the identity database is stored under the platform data directory. Ov
 - Enrollment requires an explicit `--consent` acknowledgement.
 - Enrollment videos are read in place and are not copied into Kinveil storage.
 - The store contains biometric embeddings and must be treated as sensitive data.
+- Unknown faces enter a local least-recently-seen cache capped at 10 identities;
+  raw frames, names, and conversation memories are not stored in that cache.
 - Database encryption and liveness detection are not implemented yet.
 - Face identity is for personalization, not authentication or access control.
 - Unknown and ambiguous matches are rejected rather than guessed.
@@ -173,13 +175,17 @@ three speech segments, pass their stable ID:
 kinveil voices watch --person-id PERSON_ID
 ```
 
-Kinveil then asks for voice-biometric consent once. Install the optional
-two-speaker separation backend and its Apache-2.0 model separately:
+Kinveil then asks for voice-biometric consent once. The default model download
+also installs the Apache-2.0 SepFormer model used for simultaneous speech. Its
+local PyTorch/SpeechBrain runtime must be installed first:
 
 ```bash
 python -m pip install -e '.[separation]'
-kinveil voices setup-separation-model --accept-model-license
+./download_models.sh
 ```
+
+The narrower `kinveil voices setup-separation-model --accept-model-license`
+command remains available when only the separator is missing.
 
 See [docs/voice-identity.md](docs/voice-identity.md).
 
@@ -191,7 +197,8 @@ kinveil start
 
 `kinveil start` is the primary application entry point. It opens the camera and
 microphone together and runs face presence, voice identity, lip synchronization,
-acoustic overlap detection, final-turn transcription, and chat in one session.
+acoustic overlap detection, rolling transcription, final-turn confirmation, and
+chat in one session.
 The first launch opens a local setup window if no chat model is configured. The
 model URL and parameters are saved under Kinveil's user-data directory in
 `chat.sqlite3`. The API key is encrypted there with AES-256-GCM using a key
@@ -241,14 +248,20 @@ remain available through `--whisper-model-dir PATH`. Normal `kinveil start`
 loads the default ASR model for chat, prints the assistant reply, and speaks it
 through the local Kokoro model. `--debug` additionally prints
 speaker-attributed transcription diagnostics. Use `--no-tts` for text-only
-output.
+output. Paraformer also produces best-effort `partial` and `stable` hypotheses
+about every 800 ms while the user is speaking. These previews are displayed or
+printed but never sent to the LLM, stored as memory, or used to update a voice
+identity. Only the attributed `final` turn enters chat. Pass
+`--no-streaming-preview` to disable rolling recognition.
 
-This session attributes speech only when visible mouth motion overlaps the
-detected speech interval. A known voice must agree with the recognized face.
-Conflicting identities, no visible mouth, or insufficient motion produce
-`Unknown speaker`. When multiple mouths move, a separated persistent voice is
-accepted only if exactly one moving face has the same stable identity. A known
-face with a new transient voice can be identified for the current utterance.
+This session prefers synchronized visible mouth motion and requires a known
+voice to agree with a visible recognized face. Explicit face/voice identity
+conflicts remain rejected. When no matching mouth is visible, however, a
+separated source keeps an audio-only `person:<id>` or transient
+`speaker:<track-id>` identity. This lets an off-camera participant remain a
+distinct speaker without pretending that a face was observed. When multiple
+mouths move, a separated persistent voice is accepted only if exactly one
+moving face has the same stable identity.
 When startup voice-template storage was allowed, three consistent multimodal
 observations automatically enroll at least two high-quality voice embeddings;
 the rule is identical for every enrolled person and contains no name-specific
@@ -258,11 +271,19 @@ Before extracting a voice embedding, the combined session runs acoustic
 overlapped-speech detection. Pyannote's seven-class powerset output distinguishes
 silence, one active speaker, and two active speakers per time frame. At least
 150 ms of overlap and 5% of speech frames must agree before SepFormer separates
-the segment into at most two sources. Each source is recognized independently
-and checked against synchronized face identity and mouth motion. Separated audio
-is never allowed to refresh a persistent voice-template pool, preventing model
-artifacts from contaminating long-term identity data. Without the optional
-separator, overlap safely falls back to `Unknown speaker`.
+the segment into at most two sources. Long segments are processed in overlapping
+three-second windows; source order is aligned between windows so Speaker A and
+Speaker B do not swap lanes. Each source receives its own voice track, local ASR
+result, and user-turn state. Separated audio is never allowed to refresh a
+persistent voice-template pool, preventing model artifacts from contaminating
+long-term identity data. Without the separator, overlap safely falls back to
+`Unknown speaker`.
+
+During speech, rolling ASR keeps at most six seconds of recent audio. Ordinary
+single-speaker previews use that window directly. If acoustic overlap is
+detected, only the newest three seconds are passed through SepFormer so preview
+work remains bounded; stale queued previews are replaced by the newest one and
+completed VAD segments always have processing priority.
 
 Optional local speech-to-text can run after identity attribution. Download and
 extract a sherpa-onnx multilingual Whisper model, then pass its directory:
@@ -281,10 +302,20 @@ Install the hash-pinned Apache-2.0 Chinese/English Kokoro model once:
 kinveil tts setup-model --accept-model-license
 ```
 
-`kinveil start` splits each LLM reply into sentences, synthesizes them on a
-background worker, and plays them in order. Synchronized user speech and mouth
-motion interrupt the active reply; playback audio is kept out of ASR to prevent
-self-response loops. A standalone WAV can still be generated with:
+On macOS, install the hash-pinned WebRTC AEC3 runtime once to support true
+full-duplex interruption without feeding Kinveil's own speaker output back into
+ASR:
+
+```bash
+kinveil aec setup
+kinveil aec status
+```
+
+`kinveil start` streams complete LLM sentences into a background TTS worker.
+When AEC3 is installed, the exact TTS PCM is supplied as the render reference
+and cleaned microphone PCM reaches Silero VAD and ASR. Mouth motion and recent
+text matching remain additional safeguards. A standalone WAV can still be
+generated with:
 
 ```bash
 kinveil tts synthesize "你好，我是 Kinveil。" \
@@ -294,27 +325,32 @@ kinveil tts synthesize "你好，我是 Kinveil。" \
 ```
 
 See [docs/audio-models.md](docs/audio-models.md) for model sizes, storage
-tradeoffs, playback, and interruption behavior.
+tradeoffs, playback, and interruption behavior. See [docs/aec.md](docs/aec.md)
+for the AEC3 signal path, runtime files, and delay tuning.
 
 ## Continuous presence prototype
 
 Kinveil can keep a camera preview open and periodically resolve every visible
-face. Unknown visitors receive temporary in-memory labels and are not enrolled:
+face. Unknown visitors receive stable local labels backed by a cache of the 10
+most recently seen unknown faces:
 
     kinveil faces watch
 
-Kinveil uses one startup prompt that clearly covers both camera access and
-transient in-memory face analysis before initializing the model or camera.
+Kinveil uses one startup prompt that clearly covers camera access, local face
+analysis, and the bounded unknown-face cache before initializing the model or camera.
 Press q or Escape to stop. Automated development sessions can acknowledge this
 prompt with `--allow-camera-processing`; the two older allow flags remain
 compatible when supplied together.
 
-An unknown visitor is tracked automatically in memory. After the same visitor
-has been observed in several samples, the camera window asks whether Kinveil may
-recognize that visitor on future visits. Press `y` to grant persistent biometric
-storage or `n` to keep the visitor temporary for that session; no enrollment
-hotkey or terminal input is required. A consented visitor initially receives an
-anonymous local alias and can be named later. After enrollment, Kinveil
+An unknown visitor is added automatically to the 10-person least-recently-seen
+cache, allowing `Visitor A` to leave and return without becoming a new visitor.
+The eleventh unknown visitor evicts the one seen least recently. This cache does
+not create a named profile or grant access to memories. During a real chat,
+Kinveil may offer formal enrollment only after an explicit save request, a self
+introduction, or at least three meaningful attributed turns. The LLM creates a
+confirmation request through a guarded identity tool; only a clear affirmative
+answer promotes the visitor to an unlimited formal identity. A promoted visitor
+can receive an anonymous local alias or a separately confirmed name. Kinveil
 continuously refreshes only sufficiently confident, high-quality templates. It
 stores at most 24 templates per person and at most 8 per coarse pose bucket
 (`front`, `left`, `right`, `up`, `down`, or `unknown`), pruning redundant

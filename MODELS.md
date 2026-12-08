@@ -10,7 +10,7 @@
 | 3D-Speaker CAMPPlus | 声纹向量与说话人识别 | `kinveil voices setup-models` | 28.3 MB |
 | Silero VAD | 判断何时有人说话 | `kinveil voices setup-models` | 约 0.6 MB |
 | Pyannote Segmentation 3.0 | 重叠语音检测 | `kinveil voices setup-models` | 约 5.7 MB |
-| SpeechBrain SepFormer WHAM | 双人重叠语音分离 | 单独命令下载，可选 | 约 113 MB |
+| SpeechBrain SepFormer WHAM | 双人重叠语音分离 | `download_models.sh`（需先安装 separation 依赖） | 约 113 MB |
 | Paraformer Chinese/English INT8 | 默认中文/英文语音转文字 | `kinveil voices setup-models` | 约 217 MB |
 | Whisper Small Multilingual INT8 | 多语言后备语音转文字 | 通过已有路径指定 | 约 375 MB |
 | Kokoro Multi-Lang v1.0 | 本地文字转语音 | 当前需要手动下载，可选 | 约 350 MB |
@@ -105,9 +105,9 @@ kinveil voices setup-models --accept-model-licenses
 
 命令会下载 CAMPPlus、Silero VAD、Pyannote Segmentation 3.0 和 Paraformer INT8，并通过固定的 SHA-256 检查下载及模型文件是否完整。
 
-## 5. SpeechBrain SepFormer WHAM（可选）
+## 5. SpeechBrain SepFormer WHAM（默认双人分离模型）
 
-- **状态：** 可用单独命令下载；需要先安装 `separation` 依赖。
+- **状态：** `download_models.sh` 会默认下载；需要先安装 `separation` 依赖。
 - **用途：** 尝试把两个人同时说话的混合音频分离成两个音轨，分离后再分别提取声纹和转写。
 - **模型仓库：** [`speechbrain/sepformer-wham`](https://huggingface.co/speechbrain/sepformer-wham)
 - **Kinveil 固定版本：** `3f70635a1a640713e5af867b35de7929834bdeda`
@@ -121,8 +121,11 @@ kinveil voices setup-models --accept-model-licenses
 
 ```bash
 python -m pip install -e '.[separation]'
-kinveil voices setup-separation-model --accept-model-license
+./download_models.sh
 ```
+
+只补装该模型时，也可继续使用
+`kinveil voices setup-separation-model --accept-model-license`。下载完成后推理不需联网。
 
 Hugging Face 缓存中可能会保留另一份下载文件，因此磁盘实际增加量可能高于模型目录本身。
 

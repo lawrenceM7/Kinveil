@@ -6,6 +6,8 @@ from pathlib import Path
 
 from kinveil.app import AppContainer
 from kinveil.audio import (
+    WebRTCAEC3,
+    aec_runtime_complete,
     SherpaOnnxKokoroTTS,
     SherpaOnnxParaformerTranscriber,
     SherpaOnnxWhisperTranscriber,
@@ -13,18 +15,22 @@ from kinveil.audio import (
     SpeechOutputManager,
     Transcript,
     install_kokoro_model,
+    install_webrtc_aec3,
     kokoro_model_license_summary,
 )
 from kinveil.audio.voice import (
     ActiveSpeakerResult,
     AdaptivePauseSegmenter,
     AudioVisualSessionRunner,
+    ContinuousSpeechSeparator,
     MicrophoneVoiceRunner,
     PyannoteOverlapDetector,
     SherpaOnnxVoiceBackend,
     SherpaVadSegmenter,
     SpeakerTrackSnapshot,
     SpeechBrainSepFormerSeparator,
+    StreamingTranscriptUpdate,
+    TranscriptPhase,
     VoiceIdentityEngine,
     UserTurn,
     install_default_voice_models,
@@ -43,6 +49,7 @@ from kinveil.llm import (
     ensure_chat_setup,
     unlock_chat_secrets,
 )
+from kinveil.tools import IdentityToolService
 from kinveil.vision.face import (
     CameraPresenceRunner,
     FaceEnrollment,
@@ -51,7 +58,6 @@ from kinveil.vision.face import (
     Person,
     PresenceEngine,
     PresencePermissions,
-    TrackSnapshot,
 )
 from kinveil.vision.face.service import recognize_image
 
@@ -86,6 +92,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="accept the Apache-2.0 Kokoro model package license",
     )
 
+    aec = commands.add_parser("aec", help="manage local WebRTC AEC3 echo cancellation")
+    aec_commands = aec.add_subparsers(dest="aec_command", required=True)
+    aec_commands.add_parser("setup", help="install the native WebRTC AEC3 runtime")
+    aec_commands.add_parser("status", help="show whether WebRTC AEC3 is installed")
+
     faces = commands.add_parser("faces", help="manage local face identities")
     face_commands = faces.add_subparsers(dest="face_command", required=True)
 
@@ -113,7 +124,7 @@ def build_parser() -> argparse.ArgumentParser:
     watch.add_argument(
         "--allow-camera-processing",
         action="store_true",
-        help="allow camera access and transient in-memory face processing",
+        help="allow camera access and the bounded local cache of 10 unknown faces",
     )
     watch.add_argument("--allow-camera", action="store_true")
     watch.add_argument("--allow-transient-processing", action="store_true")
@@ -195,10 +206,26 @@ def _add_session_arguments(parser: argparse.ArgumentParser, *, include_debug: bo
         default="",
         help="Whisper fallback language code; Paraformer is fixed to Chinese/English",
     )
+    parser.add_argument(
+        "--no-streaming-preview",
+        action="store_true",
+        help="disable rolling partial/stable Paraformer transcription",
+    )
     parser.add_argument("--output-device", help="speaker device index or name")
     parser.add_argument("--tts-model-dir", type=Path, help="local Kokoro model directory")
     parser.add_argument("--tts-voice-id", type=int, default=47)
     parser.add_argument("--tts-speed", type=float, default=1.0)
+    parser.add_argument(
+        "--aec-delay-ms",
+        type=int,
+        default=60,
+        help="estimated speaker-to-microphone delay for WebRTC AEC3",
+    )
+    parser.add_argument(
+        "--no-aec",
+        action="store_true",
+        help="disable WebRTC AEC3 and use playback gating only",
+    )
     parser.add_argument(
         "--no-tts",
         action="store_true",
@@ -227,6 +254,17 @@ def main(argv: list[str] | None = None) -> int:
     settings = Settings.default()
     if args.data_dir:
         settings = Settings(data_dir=args.data_dir)
+    if args.command == "aec":
+        if args.aec_command == "setup":
+            installed = install_webrtc_aec3(settings.aec_runtime_dir)
+            print(f"Installed WebRTC AEC3 runtime: {installed}")
+            return 0
+        print(
+            "WebRTC AEC3 is installed"
+            if aec_runtime_complete(settings.aec_runtime_dir)
+            else "WebRTC AEC3 is not installed; run: kinveil aec setup"
+        )
+        return 0
     if args.command == "chat":
         chat_configs = ChatConfigStore(settings.chat_database)
         secrets = EncryptedSQLiteSecretStore(settings.chat_database)
@@ -313,8 +351,9 @@ def main(argv: list[str] | None = None) -> int:
                 raise SystemExit("a chat model is required to start Kinveil")
         sensing_allowed = args.allow_local_sensing or _confirm(
             "Allow Kinveil to use the camera and microphone for local face, voice, "
-            "and lip-motion analysis, and to keep a bounded voice-template pool for "
-            "people already approved for recognition? Raw media is not recorded"
+            "and lip-motion analysis; keep the 10 most recent unknown face embeddings; "
+            "and keep a bounded voice-template pool for approved identities? "
+            "Raw media is not recorded"
         )
         if not sensing_allowed:
             raise SystemExit("camera and microphone processing were not granted")
@@ -339,11 +378,18 @@ def main(argv: list[str] | None = None) -> int:
         overlap_detector = PyannoteOverlapDetector(overlap_model)
         separation_model = args.separation_model or settings.voice_separation_model_dir
         separator = (
-            SpeechBrainSepFormerSeparator(separation_model)
+            ContinuousSpeechSeparator(SpeechBrainSepFormerSeparator(separation_model))
             if (separation_model / "hyperparams.yaml").is_file()
             else None
         )
         debug = bool(getattr(args, "debug", False))
+        if separator is None:
+            print(
+                "[multi-speaker] SepFormer is not installed; simultaneous speech "
+                "will be detected but not transcribed. Run ./download_models.sh"
+            )
+        elif debug:
+            print("[multi-speaker] local SepFormer two-speaker separation enabled")
         whisper_model_dir = args.whisper_model_dir
         needs_transcription = args.command == "start" or debug
         paraformer_model_dir = args.paraformer_model_dir or (
@@ -377,6 +423,7 @@ def main(argv: list[str] | None = None) -> int:
             else args.output_device
         )
         speech_output = None
+        echo_canceller = None
         if configured is not None and not args.no_tts:
             tts_model_directory = args.tts_model_dir or settings.tts_model_dir
             if not tts_model_directory.is_dir():
@@ -384,19 +431,40 @@ def main(argv: list[str] | None = None) -> int:
                     "Kokoro TTS model is missing; run: kinveil tts setup-model "
                     "--accept-model-license, pass --tts-model-dir, or use --no-tts"
                 )
+            if not args.no_aec and aec_runtime_complete(settings.aec_runtime_dir):
+                echo_canceller = WebRTCAEC3(
+                    settings.aec_runtime_dir,
+                    sample_rate=segmenter.sample_rate,
+                    delay_ms=args.aec_delay_ms,
+                )
+                if debug:
+                    print(
+                        f"[AEC3] enabled at {segmenter.sample_rate} Hz "
+                        f"with {args.aec_delay_ms} ms delay"
+                    )
+            elif not args.no_aec:
+                print("[AEC3] not installed; using playback echo gate")
             speech_output = SpeechOutputManager(
                 SherpaOnnxKokoroTTS(
                     tts_model_directory,
                     default_voice_id=args.tts_voice_id,
                     speed=args.tts_speed,
                 ),
-                SoundDeviceAudioPlayer(device=output_device),
+                SoundDeviceAudioPlayer(
+                    device=output_device,
+                    on_render_audio=(
+                        echo_canceller.feed_render
+                        if echo_canceller is not None
+                        else None
+                    ),
+                ),
                 on_error=lambda exc: print(f"[tts error] {exc}"),
             )
         chat_runner = None
         speech_streams = {}
         if configured is not None:
             model = OpenAICompatibleLanguageModel(configured.config, configured.api_key)
+            identity_tools = IdentityToolService(presence, container.faces)
 
             def handle_chat_delta(turn: UserTurn, delta: str) -> None:
                 if speech_output is None:
@@ -416,7 +484,15 @@ def main(argv: list[str] | None = None) -> int:
                     _handle_chat_response(turn, text, speech_output)
 
             chat_runner = BackgroundChatRunner(
-                ChatSession(model, container.llm_context, container.memories),
+                ChatSession(
+                    model,
+                    container.llm_context,
+                    container.memories,
+                    tools=identity_tools.registry,
+                    turn_context=identity_tools.prepare_turn,
+                    available_tools=identity_tools.available_tool_names,
+                    session_key=identity_tools.session_key,
+                ),
                 handle_chat_response,
                 on_delta=handle_chat_delta,
             )
@@ -438,6 +514,14 @@ def main(argv: list[str] | None = None) -> int:
             if chat_runner is not None:
                 chat_runner.interrupt()
 
+        def on_streaming_transcript(update: StreamingTranscriptUpdate) -> None:
+            if debug and update.phase is not TranscriptPhase.FINAL:
+                stable = f"; stable={update.stable_text}" if update.stable_text else ""
+                print(
+                    f"[{update.phase.value}][{update.label}] "
+                    f"{update.transcript.text}{stable}"
+                )
+
         try:
             AudioVisualSessionRunner(
                 presence,
@@ -449,6 +533,7 @@ def main(argv: list[str] | None = None) -> int:
                 camera_index=args.camera,
                 microphone_device=device,
                 on_transcript=None,
+                on_streaming_transcript=on_streaming_transcript,
                 on_turn=on_turn if needs_transcription else None,
                 on_user_speech_start=on_user_speech_start,
                 assistant_speaking=(
@@ -456,9 +541,10 @@ def main(argv: list[str] | None = None) -> int:
                     if speech_output is not None
                     else None
                 ),
-                face_enrollment_handler=lambda track: _enroll_camera_visitor(presence, track),
+                echo_canceller=echo_canceller,
                 auto_voice_enrollment=True,
                 show_transcript_overlay=not debug,
+                enable_streaming_preview=not args.no_streaming_preview,
             ).run()
         except KeyboardInterrupt:
             print("\nStopped audio-visual session.")
@@ -467,6 +553,8 @@ def main(argv: list[str] | None = None) -> int:
                 chat_runner.close(wait=False)
             if speech_output is not None:
                 speech_output.close(wait=True)
+            if echo_canceller is not None:
+                echo_canceller.close()
         return 0
 
     if args.command == "voices":
@@ -613,8 +701,8 @@ def main(argv: list[str] | None = None) -> int:
             args.allow_camera and args.allow_transient_processing
         )
         camera_processing_allowed = preapproved or _confirm(
-            "Allow Kinveil to open the camera and analyze faces transiently in memory? "
-            "Frames are not recorded"
+            "Allow Kinveil to open the camera and keep the 10 most recent unknown face "
+            "embeddings locally for return recognition? Frames are not recorded"
         )
         if not camera_processing_allowed:
             raise SystemExit("camera access and transient face processing were not granted")
@@ -633,7 +721,6 @@ def main(argv: list[str] | None = None) -> int:
             engine,
             camera_index=args.camera,
             sample_interval_seconds=args.interval,
-            enrollment_handler=lambda track: _enroll_camera_visitor(engine, track),
         ).run()
         return 0
     backend = InsightFaceBackend(settings.face_model, settings.detector_size)
@@ -685,7 +772,7 @@ def _print_debug_turn(turn: UserTurn) -> None:
         metrics.append(f"lang={turn.language}")
     metrics.append(f"identity={turn.identity_status}")
     metrics.append(f"lip={turn.lip_score:.3f}")
-    print(f"[{turn.label}] {turn.text} ({'; '.join(metrics)})")
+    print(f"[final][{turn.label}] {turn.text} ({'; '.join(metrics)})")
 
 
 def _print_chat_response(turn: UserTurn, text: str) -> None:
@@ -724,17 +811,6 @@ def _confirm(prompt: str) -> bool:
     except EOFError:
         return False
     return answer.strip().lower() in {"y", "yes"}
-
-
-def _enroll_camera_visitor(engine: PresenceEngine, track: TrackSnapshot) -> str | None:
-    person = engine.persist_track(
-        track.track_id,
-        biometric_consent=True,
-    )
-    counts = engine.store.pose_counts(person.id)
-    summary = ", ".join(f"{pose}:{count}" for pose, count in sorted(counts.items()))
-    print(f"Saved {person.name} ({person.id}); templates: {summary}")
-    return f"Saved {person.name}; keep moving slowly to improve recognition"
 
 
 if __name__ == "__main__":

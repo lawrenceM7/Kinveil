@@ -32,15 +32,18 @@ session or a review queue instead of being written into somebody's memory.
 
 ### Permission is progressive
 
-Camera access, biometric processing/storage, and memory storage remain distinct
-purposes. The combined local session can explain camera/microphone processing
-and bounded voice-template storage in one startup permission, while an unknown
-visitor still requires approval before becoming a persistent identity.
+Camera access, bounded unknown-face caching, formal identity enrollment, and
+memory storage remain distinct purposes. The combined local session explains
+camera/microphone processing, the 10-person face cache, and bounded voice
+templates at startup. An unknown visitor still requires an explicit affirmative
+answer before becoming a non-evictable formal identity.
 
 ### Local by default
 
-Camera frames are processed in memory. The face subsystem stores embeddings,
-consent metadata, and model versions—not raw frames or recordings. The voice
+Camera frames are processed without being recorded. The face subsystem stores a
+least-recently-seen cache of up to 10 unknown face identities plus embeddings,
+consent metadata, and model versions for formal identities—not raw frames or
+recordings. The voice
 identity subsystem likewise stores only bounded embeddings after explicit
 voice-biometric consent, never raw audio. Any future cloud feature must be
 separately disclosed and optional.
@@ -55,7 +58,7 @@ session track (Track-1)
     |
     +-- matches consented identity --> Person ID --> optional display name
     |
-    +-- no match --> Visitor A (memory only)
+    +-- no match --> Visitor A (10-person LRU cache)
                          |
                          +-- explicit biometric consent
                                   |
@@ -70,9 +73,10 @@ session track (Track-1)
 
 ### Session track
 
-A track exists only while Kinveil is running. It holds a small, bounded set of
-face embeddings in memory so that an unnamed visitor remains `Visitor A` while
-moving around. It is discarded after expiry or application shutdown.
+A live track exists only while Kinveil is running. Its stable visitor reference
+points to a local least-recently-seen cache containing no more than 10 unknown
+identities, so an unnamed visitor can leave and return as `Visitor A`. The
+eleventh unknown visitor evicts the least recently seen cached visitor.
 
 ### Persistent person
 
@@ -148,7 +152,8 @@ when face identity is confident.
 The desktop UI will expose distinct states:
 
 - `camera_allowed`: the application may open the selected camera.
-- `transient_processing_allowed`: frames may be analyzed in memory.
+- `transient_processing_allowed`: frames may be analyzed and unknown embeddings
+  may enter the disclosed, bounded 10-person cache.
 - `biometric_storage_allowed`: templates may be persisted for this person.
 - `memory_storage_allowed`: conversational memories may be persisted.
 
@@ -159,9 +164,11 @@ consent is handled separately so the user can make an explicit retention choice.
 
 On first launch Kinveil explains the camera indicator and requests access. The
 main window always shows whether the camera is active and provides an immediate
-pause control. Unknown visitors remain ephemeral. When a visitor wants Kinveil
-to recognize them later, the UI asks for biometric consent and guides them
-through front, left, right, up, and down views without recording a video file.
+pause control. Unknown visitors remain evictable and cannot access personal
+memories. When a visitor asks to be remembered, introduces themselves, or
+completes several meaningful attributed dialogue turns, Kinveil may ask how to
+address them and whether to promote their cached face to a formal identity. The
+identity tool requires a separate explicit affirmative answer before promotion.
 
 The experience may resemble Face ID enrollment, but Kinveil must not claim Face
 ID-level security: ordinary RGB webcams generally lack dedicated depth and

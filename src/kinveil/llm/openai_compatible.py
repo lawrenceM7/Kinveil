@@ -79,16 +79,27 @@ class OpenAICompatibleLanguageModel:
     def _payload(self, request: LLMRequest, *, stream: bool) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": self.config.model,
-            "messages": [
-                {"role": message.role, "content": message.content}
-                for message in request.messages
-            ],
+            "messages": [self._message_payload(message) for message in request.messages],
             "stream": stream,
             "max_tokens": self.config.maximum_output_tokens,
             "temperature": self.config.temperature,
         }
         if request.tools:
             payload["tools"] = list(request.tools)
+        return payload
+
+    @staticmethod
+    def _message_payload(message: Any) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "role": message.role,
+            "content": message.content,
+        }
+        if message.tool_call_id:
+            payload["tool_call_id"] = message.tool_call_id
+        if message.name:
+            payload["name"] = message.name
+        if message.tool_calls:
+            payload["tool_calls"] = list(message.tool_calls)
         return payload
 
     def _request(self, payload: dict[str, Any], *, accept: str) -> urllib.request.Request:

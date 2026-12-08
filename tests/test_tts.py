@@ -1,9 +1,11 @@
 import hashlib
 import io
+import sys
 import tarfile
 import threading
 import time
 import wave
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -32,6 +34,43 @@ def test_generated_samples_are_encoded_as_mono_pcm16_wav():
     samples, sample_rate = _decode_pcm_wav(data)
     assert sample_rate == 24_000
     assert np.allclose(samples, [-32767 / 32768, 0.0, 32767 / 32768])
+
+
+def test_sounddevice_player_forwards_the_exact_render_blocks(monkeypatch):
+    written = []
+    references = []
+
+    class OutputStream:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+        def write(self, block):
+            written.append(np.asarray(block).reshape(-1).copy())
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sounddevice",
+        SimpleNamespace(OutputStream=OutputStream),
+    )
+    samples = np.linspace(-0.5, 0.5, 480, dtype=np.float32)
+    speech = SynthesizedSpeech(_encode_pcm16_wav(samples, 24_000), "audio/wav", 24_000)
+    player = tts_module.SoundDeviceAudioPlayer(
+        block_seconds=0.01,
+        on_render_audio=lambda block, rate: references.append((block.copy(), rate)),
+    )
+
+    assert player.play(speech, threading.Event())
+    assert [rate for _, rate in references] == [24_000, 24_000]
+    assert np.allclose(
+        np.concatenate([block for block, _ in references]),
+        np.concatenate(written),
+    )
 
 
 def test_kokoro_voice_id_must_be_numeric():

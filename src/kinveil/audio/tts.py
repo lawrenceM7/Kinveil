@@ -98,11 +98,13 @@ class SoundDeviceAudioPlayer:
         *,
         device: int | str | None = None,
         block_seconds: float = 0.05,
+        on_render_audio: Callable[[np.ndarray, int], None] | None = None,
     ) -> None:
         if block_seconds <= 0:
             raise ValueError("block_seconds must be positive")
         self.device = device
         self.block_seconds = block_seconds
+        self.on_render_audio = on_render_audio
 
     def play(self, speech: SynthesizedSpeech, stop: threading.Event) -> bool:
         if speech.media_type != "audio/wav":
@@ -125,7 +127,10 @@ class SoundDeviceAudioPlayer:
                 if stop.is_set():
                     stream.abort(ignore_errors=True)
                     return False
-                stream.write(samples[offset : offset + block_size].reshape(-1, 1))
+                block = samples[offset : offset + block_size]
+                if self.on_render_audio is not None:
+                    self.on_render_audio(block, sample_rate)
+                stream.write(block.reshape(-1, 1))
         return not stop.is_set()
 
 

@@ -18,6 +18,7 @@ class MouthMotion:
     observed_at: float
     score: float
     visible: bool
+    subject_ref: str | None = None
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,7 @@ class ActiveSpeakerResult:
     face_track_id: str | None
     voice_track_id: str
     lip_score: float
+    subject_ref: str | None = None
 
 
 class MouthMotionAnalyzer:
@@ -66,6 +68,7 @@ class MouthMotionAnalyzer:
                 observed_at,
                 score,
                 visible,
+                face.subject_ref,
             )
             self._history.append(observation)
             observations.append(observation)
@@ -185,6 +188,7 @@ class AudioVisualSpeakerResolver:
                     face.face_track_id,
                     voice.track_id,
                     lip_score,
+                    face.subject_ref,
                 )
             if len(matching) > 1:
                 return self._unknown(voice, "voice matches multiple visible faces", scored)
@@ -203,6 +207,7 @@ class AudioVisualSpeakerResolver:
                 face.face_track_id,
                 voice.track_id,
                 lip_score,
+                face.subject_ref,
             )
         if face.person_id is not None and voice.person_id is None:
             return ActiveSpeakerResult(
@@ -213,6 +218,7 @@ class AudioVisualSpeakerResolver:
                 face.face_track_id,
                 voice.track_id,
                 lip_score,
+                face.subject_ref,
             )
         if face.person_id is None and voice.person_id is None:
             return ActiveSpeakerResult(
@@ -223,6 +229,7 @@ class AudioVisualSpeakerResolver:
                 face.face_track_id,
                 voice.track_id,
                 lip_score,
+                face.subject_ref,
             )
         return self._unknown(voice, "voice identity lacks matching face identity", scored)
 
@@ -240,4 +247,5 @@ class AudioVisualSpeakerResolver:
             scored[0][1].face_track_id if scored else None,
             voice.track_id,
             scored[0][0] if scored else 0.0,
+            scored[0][1].subject_ref if scored else None,
         )

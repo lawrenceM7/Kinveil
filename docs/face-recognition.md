@@ -13,10 +13,14 @@ still pass through the permission system.
 5. Reject near-duplicate samples and store up to 24 varied templates in SQLite.
 6. Delete all partial data if no usable frame is found.
 
-The continuous camera path automatically offers enrollment after an unknown
-track has remained stable for several observations. The camera window requests
-explicit biometric consent with a `y`/`n` choice; it never persists an unknown
-visitor merely because camera processing was allowed. Persistent templates are
+The continuous camera path stores only the 10 most recently seen unknown face
+identities in a least-recently-seen cache. This bounded cache supports return
+recognition but does not create a formal person, attach a name, or expose any
+person-scoped memories. The startup disclosure covers this local cache. Formal
+enrollment is offered conversationally only after an explicit save request, a
+self-introduction, or at least three meaningful attributed turns. A guarded LLM
+tool creates the request, and a separate explicit affirmative answer is required
+before promotion to a formal identity. Persistent formal templates are
 maintained as a bounded representative pool: 24 samples per person, with no
 more than 8 in one coarse head-pose bucket. New near-duplicates are ignored
 unless their detector quality is meaningfully better; when a bucket is full,

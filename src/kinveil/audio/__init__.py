@@ -1,3 +1,10 @@
+from .aec import (
+    AECUnavailableError,
+    EchoCanceller,
+    WebRTCAEC3,
+    aec_runtime_complete,
+    install_webrtc_aec3,
+)
 from .stt import (
     AudioTranscriber,
     SherpaOnnxParaformerTranscriber,
@@ -21,8 +28,10 @@ from .tts import (
 from .voice import SpeakerTrackSnapshot, VoiceIdentityEngine, VoiceRecognizer, VoiceStore
 
 __all__ = [
+    "AECUnavailableError",
     "AudioTranscriber",
     "AudioPlayer",
+    "EchoCanceller",
     "SherpaOnnxKokoroTTS",
     "SherpaOnnxParaformerTranscriber",
     "SherpaOnnxWhisperTranscriber",
@@ -37,7 +46,10 @@ __all__ = [
     "VoiceIdentityEngine",
     "VoiceRecognizer",
     "VoiceStore",
+    "WebRTCAEC3",
+    "aec_runtime_complete",
     "install_kokoro_model",
+    "install_webrtc_aec3",
     "kokoro_model_license_summary",
     "normalize_for_speech",
     "split_for_speech",

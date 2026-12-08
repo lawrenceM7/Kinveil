@@ -8,6 +8,7 @@ from .models import (
     FaceMatch,
     Person,
     TrackSnapshot,
+    TransientVisitor,
 )
 from .presence import PresenceEngine, PresencePermissions
 from .recognizer import FaceRecognizer
@@ -17,5 +18,5 @@ __all__ = [
     "CameraPresenceRunner", "DetectedFace", "EnrollmentSummary", "FaceBackend",
     "FaceBox", "FaceEnrollment", "FaceMatch", "FaceRecognizer", "FaceStore",
     "InsightFaceBackend", "Person", "PresenceEngine", "PresencePermissions",
-    "TrackSnapshot",
+    "TrackSnapshot", "TransientVisitor",
 ]

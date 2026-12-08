@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -86,6 +87,37 @@ class VoiceIdentityEngine:
             allow_persistent_update=allow_persistent_update,
         )
 
+    def process_audio_batch(
+        self,
+        sources: Sequence[np.ndarray],
+        sample_rate: int,
+        *,
+        quality_scores: Sequence[float] | None = None,
+        observed_at: float | None = None,
+        allow_persistent_update: bool = False,
+    ) -> tuple[SpeakerTrackSnapshot, ...]:
+        """Assign separated sources to distinct speaker tracks in one event."""
+        if quality_scores is not None and len(quality_scores) != len(sources):
+            raise ValueError("quality score count must match source count")
+        embeddings = [
+            self.backend.embed(np.asarray(source, dtype=np.float32).reshape(-1), sample_rate)
+            for source in sources
+        ]
+        assigned: set[str] = set()
+        snapshots: list[SpeakerTrackSnapshot] = []
+        for index, embedding in enumerate(embeddings):
+            quality = quality_scores[index] if quality_scores is not None else 0.0
+            snapshot = self.process_embedding(
+                embedding,
+                quality_score=quality,
+                observed_at=observed_at,
+                allow_persistent_update=allow_persistent_update,
+                excluded_track_ids=assigned,
+            )
+            assigned.add(snapshot.track_id)
+            snapshots.append(snapshot)
+        return tuple(snapshots)
+
     def process_embedding(
         self,
         embedding: np.ndarray,
@@ -93,30 +125,44 @@ class VoiceIdentityEngine:
         quality_score: float = 0.0,
         observed_at: float | None = None,
         allow_persistent_update: bool = True,
+        excluded_track_ids: set[str] | None = None,
     ) -> SpeakerTrackSnapshot:
         now = time.monotonic() if observed_at is None else observed_at
         self.expire_tracks(now)
         vector = normalize_voice_embedding(embedding)
         match = self.recognizer.match(vector)
 
+        excluded = excluded_track_ids or set()
         if match.accepted and match.person_id is not None:
-            track = self._known_track(match.person_id)
+            track = self._known_track(match.person_id, excluded)
             if track is None:
-                track = self._new_track(
-                    now,
-                    person_id=match.person_id,
-                    label=self.store.person_label(match.person_id),
+                duplicate = any(
+                    item.person_id == match.person_id and item.id in excluded
+                    for item in self._tracks.values()
                 )
-            track.confidence = match.similarity
-            if allow_persistent_update and quality_score >= self.update_quality_threshold:
-                self.store.maintain_embedding_pool(
-                    match.person_id,
-                    vector,
-                    quality_score=quality_score,
-                    max_samples=self.max_persistent_samples,
-                )
+                if duplicate:
+                    track = self._nearest_transient_track(vector, excluded)
+                    if track is None:
+                        track = self._new_track(now)
+                else:
+                    track = self._new_track(
+                        now,
+                        person_id=match.person_id,
+                        label=self.store.person_label(match.person_id),
+                    )
+            if track.person_id == match.person_id:
+                track.confidence = match.similarity
+                if allow_persistent_update and quality_score >= self.update_quality_threshold:
+                    self.store.maintain_embedding_pool(
+                        match.person_id,
+                        vector,
+                        quality_score=quality_score,
+                        max_samples=self.max_persistent_samples,
+                    )
+            else:
+                track.confidence = 0.0
         else:
-            track = self._nearest_transient_track(vector)
+            track = self._nearest_transient_track(vector, excluded)
             if track is None:
                 track = self._new_track(now)
             track.confidence = 0.0
@@ -177,17 +223,29 @@ class VoiceIdentityEngine:
     def tracks(self) -> tuple[SpeakerTrackSnapshot, ...]:
         return tuple(self._snapshot(track) for track in self._tracks.values())
 
-    def _known_track(self, person_id: str) -> _SpeakerTrack | None:
+    def _known_track(
+        self, person_id: str, excluded_track_ids: set[str] | None = None
+    ) -> _SpeakerTrack | None:
+        excluded = excluded_track_ids or set()
         return next(
-            (track for track in self._tracks.values() if track.person_id == person_id),
+            (
+                track
+                for track in self._tracks.values()
+                if track.person_id == person_id and track.id not in excluded
+            ),
             None,
         )
 
-    def _nearest_transient_track(self, vector: np.ndarray) -> _SpeakerTrack | None:
+    def _nearest_transient_track(
+        self, vector: np.ndarray, excluded_track_ids: set[str] | None = None
+    ) -> _SpeakerTrack | None:
+        excluded = excluded_track_ids or set()
         compatible = [
             track
             for track in self._tracks.values()
-            if track.person_id is None and track.embeddings[0].shape == vector.shape
+            if track.person_id is None
+            and track.id not in excluded
+            and track.embeddings[0].shape == vector.shape
         ]
         if not compatible:
             return None

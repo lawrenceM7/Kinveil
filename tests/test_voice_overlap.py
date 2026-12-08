@@ -1,7 +1,12 @@
 import numpy as np
 
 from kinveil.audio.stt import Transcript
-from kinveil.audio.voice import AudioVisualSessionRunner, SpeechSegment
+from kinveil.audio.voice import (
+    AudioVisualSessionRunner,
+    SpeechSegment,
+    StreamingTranscriptUpdate,
+    TranscriptPhase,
+)
 from kinveil.audio.voice.active_speaker import ActiveSpeakerResult
 from kinveil.audio.voice.models import SpeakerTrackSnapshot
 from kinveil.audio.voice.overlap import OverlapDetection, PyannoteOverlapDetector
@@ -136,6 +141,28 @@ def test_overlapping_audio_is_separated_without_updating_templates():
     assert all(not call[2]["allow_persistent_update"] for call in voice.calls)
 
 
+def test_offscreen_voice_becomes_an_attributed_audio_only_speaker():
+    runner = AudioVisualSessionRunner(
+        presence=object(),
+        voice=object(),
+        segmenter=Segmenter(),
+        overlap_detector=AlwaysOverlap(),
+    )
+    voice = SpeakerTrackSnapshot("voice-7", None, "Speaker C", 0.0, False, 2, 2.0)
+
+    result = runner._resolve_speaker(
+        voice,
+        segment_started_at=1.0,
+        segment_ended_at=2.0,
+        allow_audio_only=True,
+    )
+
+    assert result.accepted
+    assert result.label == "Speaker C"
+    assert result.face_track_id is None
+    assert result.subject_ref == "speaker:voice-7"
+
+
 def test_debug_transcript_callback_receives_resolved_speaker_and_text():
     reported = []
     runner = AudioVisualSessionRunner(
@@ -150,6 +177,44 @@ def test_debug_transcript_callback_receives_resolved_speaker_and_text():
     runner._report_transcripts(((result, Transcript("hello")),))
 
     assert reported == [("Alice", "hello")]
+
+
+def test_streaming_preview_never_advances_turn_but_final_is_reported():
+    reported = []
+    runner = AudioVisualSessionRunner(
+        presence=object(),
+        voice=object(),
+        segmenter=Segmenter(),
+        overlap_detector=AlwaysOverlap(),
+        on_streaming_transcript=reported.append,
+    )
+    result = ActiveSpeakerResult(
+        "person-1",
+        "Alice",
+        True,
+        "matched",
+        "face-1",
+        "voice-1",
+        0.1,
+        "person:person-1",
+    )
+    preview = runner._streaming_overlay(
+        StreamingTranscriptUpdate(
+            TranscriptPhase.PARTIAL,
+            Transcript("还没说完"),
+            1,
+            0,
+            "Speaker 1",
+            1.0,
+            1.5,
+        )
+    )
+
+    assert runner._ingest_turn_segments(preview, 1.0, 1.5) == ()
+    runner._report_streaming_finals(((result, Transcript("现在说完了")),), 1.0, 2.0)
+
+    assert reported[0].phase is TranscriptPhase.FINAL
+    assert reported[0].subject_ref == "person:person-1"
 
 
 def test_combined_runner_offers_stable_unknown_face_enrollment():

@@ -18,8 +18,11 @@ else
 fi
 
 readonly KINVEIL_MODEL_ROOT
+readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly KINVEIL_PYTHON="${KINVEIL_PYTHON:-python}"
 readonly VOICE_MODEL_DIR="${KINVEIL_MODEL_ROOT}/voice"
 readonly PARAFORMER_MODEL_DIR="${VOICE_MODEL_DIR}/sherpa-onnx-paraformer-zh-2024-03-09"
+readonly SEPARATION_MODEL_DIR="${VOICE_MODEL_DIR}/sepformer-wham"
 readonly TTS_MODEL_DIR="${KINVEIL_MODEL_ROOT}/tts/kokoro-multi-lang-v1_0"
 readonly TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kinveil-models.XXXXXX")"
 
@@ -27,6 +30,9 @@ cleanup() {
   rm -r -- "${TEMP_DIR}"
 }
 trap cleanup EXIT
+
+# WebRTC AEC3 is a compiled native runtime rather than a model. Install it
+# separately after this script with: kinveil aec setup
 
 download_file() {
   local url="$1"
@@ -160,6 +166,26 @@ download_kokoro() {
   echo "[ready] ${TTS_MODEL_DIR}"
 }
 
+download_sepformer() {
+  if [[ -f "${SEPARATION_MODEL_DIR}/hyperparams.yaml" ]]; then
+    echo "[skip] SpeechBrain SepFormer WHAM: ${SEPARATION_MODEL_DIR}"
+    return
+  fi
+
+  if ! "${KINVEIL_PYTHON}" -c 'import speechbrain, torch, torchaudio' >/dev/null 2>&1; then
+    echo "[error] SepFormer requires the local separation runtime." >&2
+    echo "        Install it, then rerun this script:" >&2
+    echo "        ${KINVEIL_PYTHON} -m pip install -e '${SCRIPT_DIR}[separation]'" >&2
+    return 1
+  fi
+
+  echo "[download] SpeechBrain SepFormer WHAM"
+  PYTHONPATH="${SCRIPT_DIR}/src${PYTHONPATH:+:${PYTHONPATH}}" \
+    "${KINVEIL_PYTHON}" -m kinveil.cli \
+    voices setup-separation-model --accept-model-license
+  echo "[ready] ${SEPARATION_MODEL_DIR}"
+}
+
 echo "Kinveil model directory: ${KINVEIL_MODEL_ROOT}"
 echo
 
@@ -194,6 +220,8 @@ download_verified_file \
 
 download_kokoro
 
+download_sepformer
+
 echo
-echo "All default visual, voice, and speech models are present."
+echo "All default visual, voice, speech, and two-speaker separation models are present."
 echo "Run Kinveil with: kinveil start"

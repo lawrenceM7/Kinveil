@@ -104,18 +104,30 @@ A segment is separated after at least 150 ms of detected overlap comprising at
 least 5% of its speech frames. If SepFormer is unavailable or separation leaves
 an ambiguous identity, the result is `Unknown speaker`.
 
-Install separation independently because SpeechBrain, PyTorch, and torchaudio
-are substantially larger than the normal voice runtime:
+Install the separation runtime first because SpeechBrain, PyTorch, and torchaudio
+are substantially larger than the normal voice runtime. The normal model script
+then downloads SepFormer together with the other local models:
 
 ```bash
 python -m pip install -e '.[separation]'
-kinveil voices setup-separation-model --accept-model-license
+./download_models.sh
 ```
 
 The model is stored under Kinveil's platform data directory in
 `models/voice/sepformer-wham`. It is Apache-2.0 licensed, runs locally after the
 one-time download, expects 8 kHz audio internally, and produces two candidate
-source streams.
+source streams. Kinveil processes long utterances in overlapping windows,
+aligns source order between windows, and assigns distinct voice tracks and turn
+state machines to the two streams. A stream without a visible face remains an
+audio-only transient speaker; an explicit face/voice identity conflict is still
+rejected.
+
+While VAD remains active, Paraformer also receives bounded rolling snapshots and
+emits temporary `partial`/`stable` text. When overlap is detected, SepFormer
+separates only the latest three seconds for this preview and preserves lane order
+against the previous preview. This path never mutates voice templates or sends
+text to the LLM. The completed VAD segment is processed again through the full
+identity pipeline and is the only source of a `final` user turn.
 
 ## Local speech-to-text
 

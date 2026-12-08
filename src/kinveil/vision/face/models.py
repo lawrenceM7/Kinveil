@@ -63,6 +63,18 @@ class Person:
 
 
 @dataclass(frozen=True)
+class TransientVisitor:
+    id: str
+    local_alias: str
+    created_at: datetime
+    last_seen_at: datetime
+    appearance_count: int
+    meaningful_turn_count: int
+    prompt_status: str
+    sample_count: int
+
+
+@dataclass(frozen=True)
 class FaceMatch:
     person_id: str | None
     name: str | None
@@ -90,3 +102,4 @@ class TrackSnapshot:
     last_seen: float
     observations: int
     landmarks: tuple[tuple[float, float], ...] | None = None
+    subject_ref: str | None = None

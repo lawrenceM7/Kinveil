@@ -77,3 +77,7 @@ class Settings:
     @property
     def tts_model_dir(self) -> Path:
         return self.data_dir / "models" / "tts" / "kokoro-multi-lang-v1_0"
+
+    @property
+    def aec_runtime_dir(self) -> Path:
+        return self.data_dir / "native" / "webrtc-aec3"

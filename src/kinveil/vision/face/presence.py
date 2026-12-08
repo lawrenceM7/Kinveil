@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from threading import RLock
 from time import monotonic
 from uuid import uuid4
 
@@ -25,6 +26,7 @@ class _Track:
     box: FaceBox
     last_seen: float
     person_id: str | None = None
+    visitor_id: str | None = None
     label: str = ""
     identity_confidence: float = 0.0
     observations: int = 0
@@ -39,7 +41,7 @@ class _Track:
 
 
 class PresenceEngine:
-    """Resolves sampled camera frames without persisting unknown visitors."""
+    """Resolve faces while keeping a bounded on-disk cache of unknown visitors."""
 
     def __init__(
         self,
@@ -52,6 +54,7 @@ class PresenceEngine:
         track_threshold: float = 0.72,
         track_ttl_seconds: float = 8.0,
         max_transient_samples: int = 12,
+        max_transient_visitors: int = 10,
         max_persistent_samples: int = 24,
         max_samples_per_pose: int = 8,
         template_update_threshold: float = 0.60,
@@ -68,35 +71,38 @@ class PresenceEngine:
         self.track_threshold = track_threshold
         self.track_ttl_seconds = track_ttl_seconds
         self.max_transient_samples = max_transient_samples
+        self.max_transient_visitors = max_transient_visitors
         self.max_persistent_samples = max_persistent_samples
         self.max_samples_per_pose = max_samples_per_pose
         self.template_update_threshold = template_update_threshold
         self.min_detection_score = min_detection_score
         self.min_face_size = min_face_size
         self._tracks: dict[str, _Track] = {}
-        self._next_visitor_number = 1
+        self._lock = RLock()
 
     def process_frame(
         self, frame: np.ndarray, *, observed_at: float | None = None
     ) -> tuple[TrackSnapshot, ...]:
-        now = monotonic() if observed_at is None else observed_at
-        self._expire_tracks(now)
-        faces = tuple(
-            face
-            for face in self.backend.detect_and_embed(frame)
-            if face.detection_score >= self.min_detection_score
-            and min(face.box.width, face.box.height) >= self.min_face_size
-        )
-        assigned: set[str] = set()
-        snapshots: list[TrackSnapshot] = []
-        for face in faces:
-            track = self._resolve_face(face, now, assigned)
-            assigned.add(track.id)
-            snapshots.append(self._snapshot(track))
-        return tuple(snapshots)
+        with self._lock:
+            now = monotonic() if observed_at is None else observed_at
+            self._expire_tracks(now)
+            faces = tuple(
+                face
+                for face in self.backend.detect_and_embed(frame)
+                if face.detection_score >= self.min_detection_score
+                and min(face.box.width, face.box.height) >= self.min_face_size
+            )
+            assigned: set[str] = set()
+            snapshots: list[TrackSnapshot] = []
+            for face in faces:
+                track = self._resolve_face(face, now, assigned)
+                assigned.add(track.id)
+                snapshots.append(self._snapshot(track))
+            return tuple(snapshots)
 
     def active_tracks(self) -> tuple[TrackSnapshot, ...]:
-        return tuple(self._snapshot(track) for track in self._tracks.values())
+        with self._lock:
+            return tuple(self._snapshot(track) for track in self._tracks.values())
 
     def persist_track(
         self,
@@ -105,49 +111,76 @@ class PresenceEngine:
         biometric_consent: bool,
         display_name: str | None = None,
     ) -> Person:
-        if not biometric_consent:
-            raise ValueError("explicit biometric consent is required")
-        track = self._require_track(track_id)
-        if track.person_id:
-            person = self.store.get_person(track.person_id)
-            if display_name:
-                person = self.store.set_display_name(person.id, display_name)
-            return person
-        if not track.embeddings:
-            raise ValueError("track has no usable face samples")
-        person = self.store.create_person(display_name, consent=True)
-        for embedding, pose_label, quality_score in zip(
-            track.embeddings,
-            track.pose_labels,
-            track.quality_scores,
-            strict=True,
-        ):
-            self.store.maintain_embedding_pool(
-                person.id,
-                embedding,
-                pose_label=pose_label,
-                quality_score=quality_score,
-                max_samples=self.max_persistent_samples,
-                max_samples_per_pose=self.max_samples_per_pose,
+        with self._lock:
+            if not biometric_consent:
+                raise ValueError("explicit biometric consent is required")
+            track = self._require_track(track_id)
+            if track.person_id:
+                person = self.store.get_person(track.person_id)
+                if display_name:
+                    person = self.store.set_display_name(person.id, display_name)
+                return person
+            if not track.embeddings:
+                raise ValueError("track has no usable face samples")
+            person = self.store.create_person(display_name, consent=True)
+            for embedding, pose_label, quality_score in zip(
+                track.embeddings,
+                track.pose_labels,
+                track.quality_scores,
+                strict=True,
+            ):
+                self.store.maintain_embedding_pool(
+                    person.id,
+                    embedding,
+                    pose_label=pose_label,
+                    quality_score=quality_score,
+                    max_samples=self.max_persistent_samples,
+                    max_samples_per_pose=self.max_samples_per_pose,
+                )
+            if track.visitor_id:
+                self.store.delete_transient_visitor(track.visitor_id)
+            track.person_id = person.id
+            track.visitor_id = None
+            track.label = person.name
+            track.identity_confidence = 1.0
+            return self.store.get_person(person.id)
+
+    def persist_visitor(
+        self,
+        visitor_id: str,
+        *,
+        biometric_consent: bool,
+        display_name: str | None = None,
+    ) -> Person:
+        """Promote the currently visible transient visitor after confirmation."""
+        with self._lock:
+            track = next(
+                (item for item in self._tracks.values() if item.visitor_id == visitor_id),
+                None,
             )
-        track.person_id = person.id
-        track.label = person.name
-        track.identity_confidence = 1.0
-        return self.store.get_person(person.id)
+            if track is None:
+                raise KeyError("the visitor is no longer visible; ask them to face the camera")
+            return self.persist_track(
+                track.id,
+                biometric_consent=biometric_consent,
+                display_name=display_name,
+            )
 
     def confirm_display_name(
         self, person_id: str, display_name: str, *, confirmed: bool
     ) -> Person:
-        if not confirmed:
-            raise ValueError("a conversational name must be confirmed before saving")
-        person = self.store.set_display_name(person_id, display_name)
-        for track in self._tracks.values():
-            if track.person_id == person_id:
-                track.label = person.name
-        return person
+        with self._lock:
+            if not confirmed:
+                raise ValueError("a conversational name must be confirmed before saving")
+            person = self.store.set_display_name(person_id, display_name)
+            for track in self._tracks.values():
+                if track.person_id == person_id:
+                    track.label = person.name
+            return person
 
     def forget_track(self, track_id: str) -> None:
-        self._tracks.pop(track_id, None)
+        with self._lock:
+            self._tracks.pop(track_id, None)
 
     def _resolve_face(
         self, face: DetectedFace, now: float, assigned: set[str]
@@ -183,13 +216,55 @@ class PresenceEngine:
         else:
             track = self._closest_transient_track(embedding, assigned)
             if track is None:
-                track = self._new_track(face.box, now)
-            track.identity_confidence = max(0.0, match.similarity)
+                occupied_visitors = {
+                    item.visitor_id
+                    for item in self._tracks.values()
+                    if item.id in assigned and item.visitor_id is not None
+                }
+                visitor = self._match_cached_visitor(embedding, occupied_visitors)
+                if visitor is not None:
+                    visitor_id, alias, similarity = visitor
+                    track = self._new_track(
+                        face.box,
+                        now,
+                        visitor_id=visitor_id,
+                        label=alias,
+                    )
+                    track.identity_confidence = similarity
+                    self.store.mark_transient_reappearance(visitor_id)
+                else:
+                    protected = frozenset(
+                        item.visitor_id
+                        for item in self._tracks.values()
+                        if item.visitor_id is not None
+                    )
+                    cached = self.store.create_transient_visitor(
+                        embedding,
+                        quality_score=face.detection_score,
+                        maximum_visitors=self.max_transient_visitors,
+                        protected_ids=protected,
+                    )
+                    track = self._new_track(
+                        face.box,
+                        now,
+                        visitor_id=cached.id,
+                        label=cached.local_alias,
+                    )
+            track.identity_confidence = max(
+                track.identity_confidence, max(0.0, match.similarity)
+            )
         track.box = face.box
         track.landmarks = face.landmarks
         track.last_seen = now
         track.observations += 1
         self._add_sample(track, embedding, face.pose_label, face.detection_score)
+        if track.visitor_id:
+            self.store.add_transient_embedding(
+                track.visitor_id,
+                embedding,
+                quality_score=face.detection_score,
+                max_samples=min(self.max_transient_samples, 8),
+            )
         return track
 
     def _closest_transient_track(
@@ -205,15 +280,42 @@ class PresenceEngine:
         score, track = max(candidates, key=lambda item: item[0])
         return track if score >= self.track_threshold else None
 
-    def _new_track(self, box: FaceBox, now: float) -> _Track:
-        number = self._next_visitor_number
-        self._next_visitor_number += 1
+    def _match_cached_visitor(
+        self, embedding: np.ndarray, occupied_visitors: set[str]
+    ) -> tuple[str, str, float] | None:
+        grouped: dict[tuple[str, str], list[np.ndarray]] = {}
+        for visitor_id, alias, vector in self.store.transient_embeddings():
+            if visitor_id not in occupied_visitors and vector.shape == embedding.shape:
+                grouped.setdefault((visitor_id, alias), []).append(vector)
+        scores = sorted(
+            (
+                (float(np.max(np.vstack(vectors) @ embedding)), visitor_id, alias)
+                for (visitor_id, alias), vectors in grouped.items()
+            ),
+            reverse=True,
+        )
+        if not scores or scores[0][0] < self.track_threshold:
+            return None
+        if len(scores) > 1 and scores[0][0] - scores[1][0] < 0.04:
+            return None
+        similarity, visitor_id, alias = scores[0]
+        return visitor_id, alias, similarity
+
+    def _new_track(
+        self,
+        box: FaceBox,
+        now: float,
+        *,
+        visitor_id: str | None = None,
+        label: str = "",
+    ) -> _Track:
         track = _Track(
             id=str(uuid4()),
-            visitor_number=number,
+            visitor_number=0,
             box=box,
             last_seen=now,
-            label=f"Visitor {_visitor_label(number)}",
+            visitor_id=visitor_id,
+            label=label,
         )
         self._tracks[track.id] = track
         return track
@@ -262,13 +364,11 @@ class PresenceEngine:
             last_seen=track.last_seen,
             observations=track.observations,
             landmarks=track.landmarks,
+            subject_ref=(
+                f"person:{track.person_id}"
+                if track.person_id
+                else f"visitor:{track.visitor_id}"
+                if track.visitor_id
+                else None
+            ),
         )
-
-
-def _visitor_label(number: int) -> str:
-    result = ""
-    value = number
-    while value:
-        value, remainder = divmod(value - 1, 26)
-        result = chr(65 + remainder) + result
-    return result

@@ -119,3 +119,26 @@ def test_separated_audio_cannot_refresh_persistent_template_pool(tmp_path):
     )
 
     assert voices.sample_count(person.id) == 1
+
+
+def test_separated_sources_receive_distinct_stable_tracks_even_when_order_swaps(
+    tmp_path,
+):
+    _, _, engine = _engine(tmp_path)
+    positive = np.full(16_000, 0.4, dtype=np.float32)
+    negative = np.full(16_000, -0.4, dtype=np.float32)
+
+    first = engine.process_audio_batch(
+        (positive, negative),
+        16_000,
+        observed_at=1.0,
+    )
+    second = engine.process_audio_batch(
+        (negative, positive),
+        16_000,
+        observed_at=2.0,
+    )
+
+    assert first[0].track_id != first[1].track_id
+    assert second[0].track_id == first[1].track_id
+    assert second[1].track_id == first[0].track_id

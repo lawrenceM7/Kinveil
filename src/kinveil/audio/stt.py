@@ -113,6 +113,8 @@ class SherpaOnnxWhisperTranscriber:
 class SherpaOnnxParaformerTranscriber:
     """Chinese/English offline transcription using a Paraformer model."""
 
+    supports_rolling_preview = True
+
     def __init__(self, model_directory: Path, *, num_threads: int = 2) -> None:
         model = _find_model_file(model_directory, "model.int8.onnx")
         tokens = _find_model_file(model_directory, "tokens.txt")

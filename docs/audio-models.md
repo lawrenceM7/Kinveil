@@ -19,10 +19,15 @@ Whisper, plus the Kokoro multilingual TTS package. These files are checked
 against fixed SHA-256 hashes. Existing Whisper installations remain supported
 through `--whisper-model-dir` for languages outside Chinese and English.
 
-SepFormer additionally needs SpeechBrain, PyTorch, and torchaudio. Their
+SepFormer is included by `download_models.sh` and additionally needs SpeechBrain,
+PyTorch, and torchaudio. Install `.[separation]` before running that script. Their
 installed footprint depends on platform and what is already present; allow
 roughly another 0.5–1.5 GB. The SpeechBrain downloader can also leave a second
 copy in the Hugging Face cache.
+
+All SepFormer inference is local after this one-time download. Kinveil applies
+it to overlapping three-second windows, stabilizes the two output lanes, then
+runs voice identity and Paraformer independently for each lane.
 
 ## Text-to-speech output
 
@@ -67,9 +72,17 @@ normal audio processing. New replies supersede any queued older reply.
 ## Primary runtime command
 
 `kinveil start` is the combined production entry point for camera, microphone,
-and local spoken replies. `kinveil start --debug` additionally loads the local Paraformer model
-and prints each accepted or rejected speaker attribution with its transcript to
-the console. Debug transcription remains local and is not persisted.
+and local spoken replies. Paraformer runs rolling best-effort recognition while
+speech is active and emits `partial` or `stable` hypotheses approximately every
+800 ms. `kinveil start --debug` prints those hypotheses and the attributed
+`final` turn to the console. Debug transcription remains local and is not
+persisted; only `final` text is eligible for chat and memory processing.
+
+The rolling buffer includes about 300 ms of pre-roll and keeps at most six
+seconds for ordinary ASR. Overlapped-speech previews cap SepFormer input at the
+newest three seconds. Preview work uses a one-item latest-value queue, so a slow
+inference is followed by the newest window rather than an accumulated backlog.
+Use `--no-streaming-preview` to retain final-only recognition.
 
 The live Silero VAD accepts speech activity from 250 ms upward so ordinary short
 phrases are still passed to the recognizer, and keeps pauses shorter than 800 ms inside
