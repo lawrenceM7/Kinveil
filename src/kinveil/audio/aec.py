@@ -17,6 +17,8 @@ from urllib.request import Request, urlopen
 
 import numpy as np
 
+from .pcm import resample_mono
+
 WEBRTC_APM_VERSION = "m155.8059.4.0"
 WEBRTC_APM_LICENSE = "BSD-3-Clause"
 WEBRTC_APM_RELEASE_URL = (
@@ -79,7 +81,7 @@ class WebRTCAEC3:
         self._lock = threading.Lock()
 
     def feed_render(self, samples: np.ndarray, sample_rate: int) -> None:
-        waveform = _resample_mono(samples, sample_rate, self.sample_rate)
+        waveform = resample_mono(samples, sample_rate, self.sample_rate)
         if not waveform.size:
             return
         with self._lock:
@@ -254,18 +256,6 @@ def _wrapper_library_name() -> str:
 def _float_to_pcm16(samples: np.ndarray) -> np.ndarray:
     clipped = np.clip(np.asarray(samples, dtype=np.float32), -1.0, 1.0)
     return np.ascontiguousarray(np.round(clipped * 32767.0), dtype=np.int16)
-
-
-def _resample_mono(samples: np.ndarray, source_rate: int, target_rate: int) -> np.ndarray:
-    waveform = np.asarray(samples, dtype=np.float32).reshape(-1)
-    if source_rate <= 0 or target_rate <= 0:
-        raise ValueError("sample rates must be positive")
-    if not waveform.size or source_rate == target_rate:
-        return waveform.copy()
-    target_size = max(1, round(waveform.size * target_rate / source_rate))
-    source_positions = np.arange(waveform.size, dtype=np.float64)
-    target_positions = np.arange(target_size, dtype=np.float64) * source_rate / target_rate
-    return np.interp(target_positions, source_positions, waveform).astype(np.float32)
 
 
 def _download(url: str, destination: Path) -> None:

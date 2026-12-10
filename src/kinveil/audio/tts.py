@@ -22,6 +22,8 @@ from urllib.request import Request, urlopen
 
 import numpy as np
 
+from .pcm import resample_mono
+
 KOKORO_ARCHIVE_NAME = "kokoro-multi-lang-v1_0.tar.bz2"
 KOKORO_DOWNLOAD_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
@@ -30,6 +32,14 @@ KOKORO_DOWNLOAD_URL = (
 KOKORO_ARCHIVE_SHA256 = "60703707bc05ccd48d60e1eb723f38b07d6e474795a0b6a588d7220400e0f7a4"
 KOKORO_LICENSE = "Apache-2.0"
 KOKORO_SOURCE_URL = "https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models"
+DEFAULT_KOKORO_VOICE_ID = 3  # af_heart, American English
+KOKORO_ENGLISH_VOICE_IDS = range(28)
+_ENGLISH_LEXICON_FILES = ("lexicon-us-en.txt", "lexicon-gb-en.txt")
+_SENTENCE_END = re.compile(r"""(?:[。！？!?；;]+|\.(?=["'”’)\]]*\s))["'”’)\]]*|\n+""")
+_ENGLISH_ABBREVIATION = re.compile(
+    r"\b(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|[A-Z](?:\.[A-Z])*)\.$",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -47,6 +57,10 @@ class AudioPlayer(Protocol):
     def play(self, speech: SynthesizedSpeech, stop: threading.Event) -> bool: ...
 
 
+class AudioPlaybackError(RuntimeError):
+    """The selected output stopped accepting audio."""
+
+
 class SpeechOutputState(str, Enum):
     IDLE = "idle"
     SYNTHESIZING = "synthesizing"
@@ -60,6 +74,12 @@ class _SpeechJob:
     generation: int
     text: str
     voice: str | None
+
+
+@dataclass(frozen=True)
+class _PreparedSpeech:
+    job: _SpeechJob
+    speech: SynthesizedSpeech
 
 
 class SpeechOutputStream:
@@ -107,6 +127,8 @@ class SoundDeviceAudioPlayer:
         self.on_render_audio = on_render_audio
 
     def play(self, speech: SynthesizedSpeech, stop: threading.Event) -> bool:
+        if stop.is_set():
+            return False
         if speech.media_type != "audio/wav":
             raise ValueError(f"unsupported synthesized media type: {speech.media_type}")
         samples, sample_rate = _decode_pcm_wav(speech.audio)
@@ -116,26 +138,56 @@ class SoundDeviceAudioPlayer:
             raise RuntimeError(
                 "speaker playback requires Kinveil's voice extra"
             ) from exc
-        block_size = max(1, int(sample_rate * self.block_seconds))
-        with sounddevice.OutputStream(
-            channels=1,
-            dtype="float32",
-            samplerate=sample_rate,
-            device=self.device,
-        ) as stream:
+        output_name = "the default audio output" if self.device is None else str(self.device)
+        for attempt in range(2):
+            try:
+                device = sounddevice.query_devices(self.device, kind="output")
+                output_name = device["name"].strip()
+                output_rate = round(device["default_samplerate"])
+                channels = min(2, device["max_output_channels"])
+                stream = sounddevice.OutputStream(
+                    channels=channels,
+                    dtype="float32",
+                    samplerate=output_rate,
+                    device=device["index"],
+                )
+                try:
+                    stream.start()
+                except sounddevice.PortAudioError:
+                    stream.close()
+                    raise
+                break
+            except (sounddevice.PortAudioError, ValueError) as exc:
+                if attempt:
+                    raise AudioPlaybackError(
+                        f"Could not open {output_name}. Check your audio output or select a "
+                        f"device with --output-device. ({exc})"
+                    ) from exc
+                if stop.wait(0.15):
+                    return False
+
+        try:
+            if output_rate != sample_rate:
+                samples = resample_mono(samples, sample_rate, output_rate)
+            block_size = max(1, int(output_rate * self.block_seconds))
             for offset in range(0, samples.size, block_size):
                 if stop.is_set():
                     stream.abort(ignore_errors=True)
                     return False
                 block = samples[offset : offset + block_size]
                 if self.on_render_audio is not None:
-                    self.on_render_audio(block, sample_rate)
-                stream.write(block.reshape(-1, 1))
+                    self.on_render_audio(block, output_rate)
+                stream.write(np.repeat(block[:, None], channels, axis=1))
+            stream.stop(ignore_errors=False)
+        except sounddevice.PortAudioError as exc:
+            raise AudioPlaybackError(f"Playback on {output_name} was interrupted. ({exc})") from exc
+        finally:
+            stream.close()
         return not stop.is_set()
 
 
 class SpeechOutputManager:
-    """Synthesize and play the latest assistant reply without blocking chat or capture."""
+    """Prepare upcoming sentences while playing the current sentence."""
 
     def __init__(
         self,
@@ -154,26 +206,41 @@ class SpeechOutputManager:
         self.echo_grace_seconds = echo_grace_seconds
         self.echo_text_window_seconds = echo_text_window_seconds
         self._jobs: queue.Queue[_SpeechJob | None] = queue.Queue()
+        self._prepared: queue.Queue[_PreparedSpeech | None] = queue.Queue(maxsize=1)
         self._lock = threading.Lock()
+        self._idle = threading.Condition(self._lock)
         self._stop_playback = threading.Event()
         self._generation = 0
-        self._state = SpeechOutputState.IDLE
         self._closed = False
+        self._interrupted = False
+        self._playing_generation: int | None = None
         self._last_playback_at = float("-inf")
         self._recent_spoken: deque[tuple[float, str]] = deque(maxlen=12)
         self._open_stream_generation: int | None = None
         self._pending_jobs = 0
-        self._worker = threading.Thread(
-            target=self._run,
-            name="kinveil-speech-output",
+        self._synthesis_worker = threading.Thread(
+            target=self._synthesize,
+            name="kinveil-speech-synthesis",
             daemon=True,
         )
-        self._worker.start()
+        self._playback_worker = threading.Thread(
+            target=self._play,
+            name="kinveil-speech-playback",
+            daemon=True,
+        )
+        self._synthesis_worker.start()
+        self._playback_worker.start()
 
     @property
     def state(self) -> SpeechOutputState:
         with self._lock:
-            return self._state
+            if self._closed:
+                return SpeechOutputState.CLOSED
+            if self._playing_generation == self._generation:
+                return SpeechOutputState.PLAYING
+            if self._pending_jobs:
+                return SpeechOutputState.SYNTHESIZING
+            return SpeechOutputState.INTERRUPTED if self._interrupted else SpeechOutputState.IDLE
 
     @property
     def active(self) -> bool:
@@ -188,8 +255,6 @@ class SpeechOutputManager:
             return (
                 self._open_stream_generation == self._generation
                 or self._pending_jobs > 0
-                or self._state
-                in {SpeechOutputState.SYNTHESIZING, SpeechOutputState.PLAYING}
                 or (
                     monotonic() - self._last_playback_at
                     <= self.echo_grace_seconds
@@ -231,115 +296,136 @@ class SpeechOutputManager:
             self._pending_jobs = 0
             self._open_stream_generation = generation
             self._stop_playback.set()
+            self._stop_playback = threading.Event()
+            self._interrupted = False
         return SpeechOutputStream(self, generation, voice)
 
     def _append(self, generation: int, text: str, voice: str | None) -> None:
-        content = text.strip()
-        if not content:
-            return
+        sentences = split_for_speech(text)
         with self._lock:
             if self._closed or generation != self._generation:
                 return
-            self._pending_jobs += 1
-            self._jobs.put(_SpeechJob(generation, content, voice))
+            self._pending_jobs += len(sentences)
+            for sentence in sentences:
+                self._jobs.put(_SpeechJob(generation, sentence, voice))
 
     def _finish_stream(self, generation: int) -> None:
-        with self._lock:
+        with self._idle:
             if self._open_stream_generation == generation:
                 self._open_stream_generation = None
+                self._idle.notify_all()
+
+    def wait_until_idle(self) -> None:
+        """Wait until the current stream and all its queued playback have finished."""
+        with self._idle:
+            self._idle.wait_for(
+                lambda: self._closed
+                or (self._open_stream_generation is None and self._pending_jobs == 0)
+            )
 
     def interrupt(self) -> bool:
-        with self._lock:
-            was_active = self._state in {
-                SpeechOutputState.SYNTHESIZING,
-                SpeechOutputState.PLAYING,
-            }
-            self._generation += 1
-            self._open_stream_generation = None
-            self._pending_jobs = 0
-            self._stop_playback.set()
-            if was_active:
-                self._state = SpeechOutputState.INTERRUPTED
-            return was_active
+        with self._idle:
+            return self._interrupt_locked()
+
+    def _interrupt_locked(self) -> bool:
+        was_active = self._pending_jobs > 0
+        self._generation += 1
+        self._open_stream_generation = None
+        self._pending_jobs = 0
+        self._stop_playback.set()
+        self._interrupted |= was_active
+        self._idle.notify_all()
+        return was_active
 
     def close(self, *, wait: bool = True) -> None:
-        with self._lock:
+        with self._idle:
             if self._closed:
                 return
             self._closed = True
             self._generation += 1
             self._stop_playback.set()
             self._jobs.put(None)
+            self._idle.notify_all()
         if wait:
-            self._worker.join()
-        with self._lock:
-            self._state = SpeechOutputState.CLOSED
+            self._synthesis_worker.join()
+            self._playback_worker.join()
 
-    def _run(self) -> None:
+    def _synthesize(self) -> None:
         while True:
             job = self._jobs.get()
             if job is None:
+                self._prepared.put(None)
                 return
             if not self._is_current(job.generation):
                 continue
-            self._stop_playback = threading.Event()
             try:
-                for sentence in split_for_speech(job.text):
-                    if not self._set_state_if_current(
-                        job.generation, SpeechOutputState.SYNTHESIZING
-                    ):
-                        break
-                    speech = self.tts.synthesize(sentence, voice=job.voice)
-                    if not self._set_state_if_current(
-                        job.generation, SpeechOutputState.PLAYING
-                    ):
-                        break
-                    self._mark_playback_started(sentence)
-                    try:
-                        played = self.player.play(speech, self._stop_playback)
-                    finally:
-                        self._mark_playback_finished()
-                    if not played:
-                        break
+                speech = self.tts.synthesize(job.text, voice=job.voice)
             except Exception as exc:
-                if self.on_error is not None:
-                    self.on_error(exc)
+                self._report_error(job.generation, exc)
+                self._complete_job(job.generation)
+                continue
+            prepared = _PreparedSpeech(job, speech)
+            while self._is_current(job.generation):
+                try:
+                    self._prepared.put(prepared, timeout=0.05)
+                except queue.Full:
+                    continue
+                break
+
+    def _play(self) -> None:
+        while True:
+            prepared = self._prepared.get()
+            if prepared is None:
+                return
+            job = prepared.job
+            stop = self._begin_playback(job)
+            if stop is None:
+                continue
+            try:
+                self.player.play(prepared.speech, stop)
+            except AudioPlaybackError as exc:
+                self._report_error(job.generation, exc)
+                with self._idle:
+                    if self._generation == job.generation:
+                        self._interrupt_locked()
+            except Exception as exc:
+                self._report_error(job.generation, exc)
             finally:
-                self._set_state_if_current(job.generation, SpeechOutputState.IDLE)
+                self._end_playback()
                 self._complete_job(job.generation)
 
     def _is_current(self, generation: int) -> bool:
         with self._lock:
             return not self._closed and generation == self._generation
 
-    def _set_state_if_current(
-        self,
-        generation: int,
-        state: SpeechOutputState,
-    ) -> bool:
-        with self._lock:
-            if self._closed or generation != self._generation:
-                return False
-            self._state = state
-            return True
+    def _report_error(self, generation: int, exc: Exception) -> None:
+        if self.on_error is not None and self._is_current(generation):
+            self.on_error(exc)
 
-    def _mark_playback_started(self, text: str) -> None:
-        now = monotonic()
-        comparison = _echo_comparison_text(text)
+    def _begin_playback(self, job: _SpeechJob) -> threading.Event | None:
         with self._lock:
+            if self._closed or job.generation != self._generation:
+                return None
+            self._playing_generation = job.generation
+            now = monotonic()
             self._last_playback_at = now
             self._expire_recent_spoken(now)
+            comparison = _echo_comparison_text(job.text)
             if comparison:
                 self._recent_spoken.append((now, comparison))
+            return self._stop_playback
 
-    def _mark_playback_finished(self) -> None:
+    def _end_playback(self) -> None:
         with self._lock:
+            self._playing_generation = None
             self._last_playback_at = monotonic()
 
     def _complete_job(self, generation: int) -> None:
-        with self._lock:
+        with self._idle:
             if generation == self._generation and self._pending_jobs > 0:
                 self._pending_jobs -= 1
+                if self._pending_jobs == 0:
+                    self._idle.notify_all()
 
     def _expire_recent_spoken(self, now: float) -> None:
         cutoff = now - self.echo_text_window_seconds
@@ -359,26 +445,38 @@ def _echo_comparison_text(text: str) -> str:
 
 
 def _take_complete_speech_sentences(text: str) -> tuple[tuple[str, ...], str]:
-    boundaries = tuple(match.end() for match in re.finditer(r"[。！？!?；;]\s*|\n+", text))
+    boundaries = _sentence_boundaries(text)
     if not boundaries:
         return (), text
     boundary = boundaries[-1]
     return split_for_speech(text[:boundary]), text[boundary:]
 
 
+def _sentence_boundaries(text: str) -> tuple[int, ...]:
+    # A streamed ASCII period needs following whitespace to distinguish a
+    # sentence from a decimal or a word whose next token has not arrived.
+    return tuple(
+        match.end()
+        for match in _SENTENCE_END.finditer(text)
+        if text[match.start()] != "."
+        or _ENGLISH_ABBREVIATION.search(text, 0, match.start() + 1) is None
+    )
+
+
 class SherpaOnnxKokoroTTS:
-    """Local Chinese/English Kokoro synthesis through sherpa-onnx."""
+    """Local English Kokoro synthesis through sherpa-onnx."""
 
     def __init__(
         self,
         model_directory: Path,
         *,
-        default_voice_id: int = 47,
+        default_voice_id: int = DEFAULT_KOKORO_VOICE_ID,
         speed: float = 1.0,
         num_threads: int = 2,
     ) -> None:
         if speed <= 0:
             raise ValueError("speed must be positive")
+        self._require_english_voice(default_voice_id)
         model = _one_of(
             model_directory / "model.int8.onnx",
             model_directory / "model.onnx",
@@ -386,26 +484,7 @@ class SherpaOnnxKokoroTTS:
         voices = _required(model_directory / "voices.bin")
         tokens = _required(model_directory / "tokens.txt")
         data_dir = _required_directory(model_directory / "espeak-ng-data")
-        lexicons = [
-            path
-            for path in (
-                model_directory / "lexicon-us-en.txt",
-                model_directory / "lexicon-gb-en.txt",
-                model_directory / "lexicon-zh.txt",
-            )
-            if path.is_file()
-        ]
-        if not lexicons:
-            raise FileNotFoundError(f"Kokoro lexicon files not found in {model_directory}")
-        rule_fsts = [
-            path
-            for path in (
-                model_directory / "phone-zh.fst",
-                model_directory / "date-zh.fst",
-                model_directory / "number-zh.fst",
-            )
-            if path.is_file()
-        ]
+        lexicon = _one_of(*(model_directory / name for name in _ENGLISH_LEXICON_FILES))
         try:
             import sherpa_onnx
         except ImportError as exc:
@@ -415,7 +494,7 @@ class SherpaOnnxKokoroTTS:
             model=str(model),
             voices=str(voices),
             tokens=str(tokens),
-            lexicon=",".join(str(path) for path in lexicons),
+            lexicon=str(lexicon),
             data_dir=str(data_dir),
         )
         model_config = sherpa_onnx.OfflineTtsModelConfig(
@@ -423,10 +502,7 @@ class SherpaOnnxKokoroTTS:
             num_threads=num_threads,
             provider="cpu",
         )
-        config = sherpa_onnx.OfflineTtsConfig(
-            model=model_config,
-            rule_fsts=",".join(str(path) for path in rule_fsts),
-        )
+        config = sherpa_onnx.OfflineTtsConfig(model=model_config)
         self._tts = sherpa_onnx.OfflineTts(config)
         self.default_voice_id = default_voice_id
         self.speed = speed
@@ -440,10 +516,9 @@ class SherpaOnnxKokoroTTS:
         if not content:
             raise ValueError("text must not be empty")
         voice_id = self.default_voice_id if voice is None else _parse_voice_id(voice)
-        if not 0 <= voice_id < self.num_voices:
-            raise ValueError(
-                f"voice ID must be between 0 and {self.num_voices - 1}, got {voice_id}"
-            )
+        self._require_english_voice(voice_id)
+        if voice_id >= self.num_voices:
+            raise ValueError(f"voice ID {voice_id} is unavailable in this Kokoro model")
         generated = self._tts.generate(content, sid=voice_id, speed=self.speed)
         sample_rate = int(generated.sample_rate)
         return SynthesizedSpeech(
@@ -451,6 +526,11 @@ class SherpaOnnxKokoroTTS:
             "audio/wav",
             sample_rate,
         )
+
+    @staticmethod
+    def _require_english_voice(voice_id: int) -> None:
+        if voice_id not in KOKORO_ENGLISH_VOICE_IDS:
+            raise ValueError(f"choose an English Kokoro voice ID from 0 through 27, got {voice_id}")
 
 
 def install_kokoro_model(
@@ -538,10 +618,10 @@ def split_for_speech(text: str, *, maximum_characters: int = 120) -> tuple[str, 
     content = normalize_for_speech(text)
     if not content:
         return ()
-    sentences = re.split(r"(?<=[。！？!?；;])\s*|\n+", content)
+    boundaries = (0, *_sentence_boundaries(content), len(content))
     chunks: list[str] = []
-    for sentence in sentences:
-        remaining = sentence.strip()
+    for start, end in zip(boundaries[:-1], boundaries[1:], strict=True):
+        remaining = content[start:end].strip()
         while len(remaining) > maximum_characters:
             boundary = max(
                 remaining.rfind(marker, 0, maximum_characters + 1)
@@ -588,12 +668,7 @@ def _kokoro_model_complete(directory: Path) -> bool:
         for path in (directory / "model.int8.onnx", directory / "model.onnx")
     )
     lexicon_present = any(
-        path.is_file()
-        for path in (
-            directory / "lexicon-us-en.txt",
-            directory / "lexicon-gb-en.txt",
-            directory / "lexicon-zh.txt",
-        )
+        (directory / name).is_file() for name in _ENGLISH_LEXICON_FILES
     )
     return core_files_present and lexicon_present
 

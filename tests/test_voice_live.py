@@ -1,5 +1,6 @@
 import numpy as np
 
+from kinveil import cli
 from kinveil.audio.voice import (
     AdaptivePauseSegmenter,
     MicrophoneVoiceRunner,
@@ -10,6 +11,7 @@ from kinveil.audio.voice import (
 )
 from kinveil.audio.voice import live as live_module
 from kinveil.cli import build_parser
+from kinveil.core import Settings
 from kinveil.vision.face import FaceStore
 
 
@@ -247,12 +249,60 @@ def test_start_debug_enables_console_transcription_mode():
     assert args.whisper_model_dir.name == "whisper"
 
 
-def test_start_accepts_default_chinese_paraformer_directory():
+def test_session_asr_defaults_to_english_with_an_explicit_chinese_switch(
+    monkeypatch, tmp_path
+):
+    settings = Settings(tmp_path)
+    parser = build_parser()
+    monkeypatch.setattr(cli, "SherpaOnnxZipformerTranscriber", lambda path: ("zipformer", path))
+    monkeypatch.setattr(cli, "SherpaOnnxParaformerTranscriber", lambda path: ("paraformer", path))
+
+    default = parser.parse_args(["start", "--debug"])
+    chinese = parser.parse_args(["start", "--asr-language", "zh"])
+    watch = parser.parse_args(["session", "watch"])
+
+    assert cli._create_session_transcriber(default, settings) == (
+        "zipformer",
+        settings.voice_zipformer_model_dir,
+    )
+    assert cli._create_session_transcriber(chinese, settings) == (
+        "paraformer",
+        settings.voice_paraformer_model_dir,
+    )
+    assert cli._create_session_transcriber(watch, settings) is None
+
+
+def test_start_accepts_custom_chinese_paraformer_directory():
     args = build_parser().parse_args(
         ["start", "--debug", "--paraformer-model-dir", "paraformer"]
     )
 
     assert args.paraformer_model_dir.name == "paraformer"
+
+
+def test_asr_setup_installs_both_language_models(monkeypatch, tmp_path):
+    settings = Settings(tmp_path)
+    installed = {}
+
+    def install_english(path, *, accept_model_license):
+        assert accept_model_license
+        installed["en"] = path
+        return path
+
+    def install_chinese(path, *, accept_model_license):
+        assert accept_model_license
+        installed["zh"] = path
+        return path
+
+    monkeypatch.setattr(cli, "install_zipformer_model", install_english)
+    monkeypatch.setattr(cli, "install_paraformer_model", install_chinese)
+
+    args = ["--data-dir", str(tmp_path), "voices", "setup-asr-models", "--accept-model-licenses"]
+    assert cli.main(args) == 0
+    assert installed == {
+        "en": settings.voice_zipformer_model_dir,
+        "zh": settings.voice_paraformer_model_dir,
+    }
 
 
 def test_separation_setup_requires_explicit_license_flag():

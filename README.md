@@ -151,10 +151,9 @@ kinveil voices setup-models --accept-model-licenses
 ```
 
 The setup command prints the third-party model licenses unless the acceptance
-flag is present. It downloads an Apache-2.0 3D-Speaker CAM++ embedding model,
-the MIT-licensed Silero VAD and Pyannote Segmentation models, and the MIT-licensed
-Paraformer Chinese/English INT8 files used by debug transcription. Every archive
-and installed model file is checked against a fixed SHA-256 hash.
+flag is present. It downloads the 3D-Speaker CAM++ embedding model, Silero VAD,
+Pyannote Segmentation, English Zipformer and Chinese/English Paraformer. Every
+archive and installed model file is checked against a fixed SHA-256 hash.
 
 Listen without persisting unknown speakers:
 
@@ -247,21 +246,37 @@ to the terminal, use:
 kinveil start --debug
 ```
 
-Debug lines include the resolved identity, transcript, lip-motion score, and
-decision reason. The regular
-`kinveil voices setup-models --accept-model-licenses` command installs the
-default Paraformer model at
-`models/voice/sherpa-onnx-paraformer-zh-2024-03-09`; pass
-`--paraformer-model-dir PATH` to use another directory. Existing Whisper models
-remain available through `--whisper-model-dir PATH`. Normal `kinveil start`
-loads the default ASR model for chat, prints the assistant reply, and speaks it
-through the local Kokoro model. `--debug` additionally prints
+`kinveil start` uses the English-only Zipformer model, prints the assistant
+reply, and speaks it through the local English Kokoro voice. `--debug` adds
 speaker-attributed transcription diagnostics. Use `--no-tts` for text-only
-output. Paraformer also produces best-effort `partial` and `stable` hypotheses
+output. `./download_models.sh` and
+`kinveil voices setup-models --accept-model-licenses` install the English and
+Chinese ASR models. To install just those two models, use
+`kinveil voices setup-asr-models --accept-model-licenses`.
+
+To use the previously tested Paraformer for Mandarin and mixed Chinese/English
+speech, run `kinveil start --debug --asr-language zh`. This option selects only
+the recognizer. Replies and speech output are still in English. To load an
+existing custom model directory, use `--paraformer-model-dir PATH` or
+`--whisper-model-dir PATH`.
+
+Zipformer and Paraformer produce best-effort `partial` and `stable` hypotheses
 about every 800 ms while the user is speaking. These previews are displayed or
 printed but never sent to the LLM, stored as memory, or used to update a voice
 identity. Only the attributed `final` turn enters chat. Pass
 `--no-streaming-preview` to disable rolling recognition.
+
+To test spoken replies from typed prompts, use:
+
+```bash
+kinveil start --debug --text-input
+```
+
+Type a message and press Enter. Kinveil prints and speaks its reply with the
+configured chat model, local English TTS and selected output device. The next prompt
+appears when playback finishes. Use `/quit`, Ctrl+D or Ctrl+C to leave. This
+mode skips the camera and microphone and keeps chat history only for that run.
+The usual `--tts-voice-id`, `--tts-speed` and `--output-device` options still apply.
 
 This session prefers synchronized visible mouth motion and requires a known
 voice to agree with a visible recognized face. Explicit face/voice identity
@@ -320,16 +335,16 @@ kinveil aec setup
 kinveil aec status
 ```
 
-`kinveil start` streams complete LLM sentences into a background TTS worker.
+`kinveil start` requests English replies and streams complete sentences into a
+background TTS worker. Kokoro uses American English voice 3 by default.
 When AEC3 is installed, the exact TTS PCM is supplied as the render reference
 and cleaned microphone PCM reaches Silero VAD and ASR. Mouth motion and recent
 text matching remain additional safeguards. A standalone WAV can still be
 generated with:
 
 ```bash
-kinveil tts synthesize "你好，我是 Kinveil。" \
+kinveil tts synthesize "Hi, I am Kinveil. How can I help?" \
   --model-dir /path/to/kokoro-multi-lang-v1_0 \
-  --voice-id 47 \
   --output ./reply.wav
 ```
 

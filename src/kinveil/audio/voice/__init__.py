@@ -7,6 +7,7 @@ from .model_files import (
     install_default_voice_models,
     install_paraformer_model,
     install_whisper_model,
+    install_zipformer_model,
     voice_model_license_summary,
 )
 from .models import SpeakerTrackSnapshot, VoiceMatch
@@ -67,6 +68,7 @@ __all__ = [
     "install_paraformer_model",
     "install_sepformer_model",
     "install_whisper_model",
+    "install_zipformer_model",
     "normalize_voice_embedding",
     "voice_model_license_summary",
 ]

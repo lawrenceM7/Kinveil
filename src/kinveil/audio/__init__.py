@@ -9,6 +9,7 @@ from .stt import (
     AudioTranscriber,
     SherpaOnnxParaformerTranscriber,
     SherpaOnnxWhisperTranscriber,
+    SherpaOnnxZipformerTranscriber,
     SpeechToText,
     Transcript,
 )
@@ -35,6 +36,7 @@ __all__ = [
     "SherpaOnnxKokoroTTS",
     "SherpaOnnxParaformerTranscriber",
     "SherpaOnnxWhisperTranscriber",
+    "SherpaOnnxZipformerTranscriber",
     "SoundDeviceAudioPlayer",
     "SpeakerTrackSnapshot",
     "SpeechToText",

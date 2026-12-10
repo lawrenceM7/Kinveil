@@ -122,8 +122,8 @@ state machines to the two streams. A stream without a visible face remains an
 audio-only transient speaker; an explicit face/voice identity conflict is still
 rejected.
 
-While VAD remains active, Paraformer also receives bounded rolling snapshots and
-emits temporary `partial`/`stable` text. When overlap is detected, SepFormer
+While VAD remains active, the selected ASR model receives bounded rolling
+snapshots and emits temporary `partial`/`stable` text. When overlap is detected, SepFormer
 separates only the latest three seconds for this preview and preserves lane order
 against the previous preview. This path never mutates voice templates or sends
 text to the LLM. The completed VAD segment is processed again through the full
@@ -131,9 +131,9 @@ identity pipeline and is the only source of a `final` user turn.
 
 ## Local speech-to-text
 
-Kinveil can optionally transcribe every clean or separated source using a local
-sherpa-onnx Whisper model. Pass an extracted multilingual model directory to
-`kinveil session watch --whisper-model-dir PATH`. Each transcript is attached to
-the corresponding resolved speaker for display, so the UI can show who said
-what. The current layer keeps transcripts in memory only; it does not yet write
-conversation memories.
+Kinveil can transcribe each clean or separated source with a local model.
+`kinveil start` uses English-only Zipformer by default. Pass `--asr-language zh`
+to use Paraformer for Mandarin or mixed Chinese and English.
+`kinveil session watch` supports the same language options for optional transcription and accepts
+an existing multilingual Whisper model through `--whisper-model-dir PATH`.
+Each transcript is attached to the corresponding resolved speaker for display.

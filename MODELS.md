@@ -11,7 +11,8 @@
 | Silero VAD | 判断何时有人说话 | `kinveil voices setup-models` | 约 0.6 MB |
 | Pyannote Segmentation 3.0 | 重叠语音检测 | `kinveil voices setup-models` | 约 5.7 MB |
 | SpeechBrain SepFormer WHAM | 双人重叠语音分离 | `download_models.sh`（需先安装 separation 依赖） | 约 113 MB |
-| Paraformer Chinese/English INT8 | 默认中文/英文语音转文字 | `kinveil voices setup-models` | 约 217 MB |
+| Zipformer English INT8 | 默认语音转文字，仅英语 | `kinveil voices setup-asr-models` | 约 71 MB |
+| Paraformer Chinese/English INT8 | 中文语音转文字，兼容中英混说 | `kinveil voices setup-asr-models` | 约 217 MB |
 | Whisper Small Multilingual INT8 | 多语言后备语音转文字 | 通过已有路径指定 | 约 375 MB |
 | Kokoro Multi-Lang v1.0 | 本地文字转语音 | 当前需要手动下载，可选 | 约 350 MB |
 
@@ -97,13 +98,13 @@ Kinveil 自己管理的模型默认保存在：
 - **下载文件：** [Sherpa-ONNX Pyannote Segmentation 3.0](https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2)
 - **许可证：** MIT。
 
-一次安装上述三个默认音频模型和 Paraformer 中文/英文转写模型：
+一次安装上述三个音频模型和两套语音识别模型：
 
 ```bash
 kinveil voices setup-models --accept-model-licenses
 ```
 
-命令会下载 CAMPPlus、Silero VAD、Pyannote Segmentation 3.0 和 Paraformer INT8，并通过固定的 SHA-256 检查下载及模型文件是否完整。
+命令会下载 CAMPPlus、Silero VAD、Pyannote Segmentation 3.0、英文 Zipformer 和中文 Paraformer，并通过固定的 SHA-256 检查文件是否完整。
 
 ## 5. SpeechBrain SepFormer WHAM（默认双人分离模型）
 
@@ -129,17 +130,34 @@ python -m pip install -e '.[separation]'
 
 Hugging Face 缓存中可能会保留另一份下载文件，因此磁盘实际增加量可能高于模型目录本身。
 
-## 6. Paraformer Chinese/English INT8（默认）
+## 6. 本地语音识别
 
-- **状态：** 由 `kinveil voices setup-models --accept-model-licenses` 自动下载。
-- **用途：** 针对普通话和英语的本地语音转文字，作为 `kinveil start --debug` 的默认识别器。
+`./download_models.sh` 和 `kinveil voices setup-models --accept-model-licenses` 都会安装两套识别模型。只补装两套 ASR 可运行：
+
+```bash
+kinveil voices setup-asr-models --accept-model-licenses
+```
+
+### Zipformer English INT8（默认）
+
+- **用途：** `kinveil start` 默认选择此模型，仅识别英语，无需自动检测语言。下载完成后可离线运行。
+- **模型来源：** [Sherpa-ONNX Zipformer en 2023-06-26](https://huggingface.co/csukuangfj/sherpa-onnx-zipformer-en-2023-06-26)
+- **Kinveil 固定版本：** `11a70a47ec5fd969c17b8d0818681d222a147781`
+- **默认目录：** `~/Library/Application Support/Kinveil/models/voice/sherpa-onnx-zipformer-en-2023-06-26/`
+- **运行文件：** INT8 编码器、FP32 解码器、INT8 Joiner 和 `tokens.txt`，合计约 71 MB。
+- **许可证：** Apache-2.0。
+
+### Paraformer Chinese/English INT8（手动切换）
+
+- **用途：** 保留已测试的普通话及中英混说识别，下载完成后可离线运行。
 - **模型来源：** [Sherpa-ONNX Paraformer zh 2024-03-09](https://huggingface.co/csukuangfj/sherpa-onnx-paraformer-zh-2024-03-09)
+- **Kinveil 固定版本：** `906992d326ebf0c5171cde675aa0902be9e5bc6c`
 - **默认目录：** `~/Library/Application Support/Kinveil/models/voice/sherpa-onnx-paraformer-zh-2024-03-09/`
 - **运行文件：** `model.int8.onnx`（约 217 MB）和 `tokens.txt`（约 74 KB）。
 - **许可证：** Apache-2.0（FunASR Paraformer）。
 
 ```bash
-kinveil start --debug --paraformer-model-dir /path/to/sherpa-onnx-paraformer-zh-2024-03-09
+kinveil start --debug --asr-language zh
 ```
 
 ## 7. Whisper Small Multilingual INT8（多语言后备）
@@ -167,17 +185,17 @@ Kinveil 直接下载并校验上面三个运行文件，不下载额外的 FP32 
 kinveil start --debug --whisper-model-dir /path/to/sherpa-onnx-whisper-small
 ```
 
-普通的 `kinveil start` 不会为了显示界面而自动运行语音转文字；`--debug` 才会把转写结果打印到控制台。
+普通的 `kinveil start` 会将最终转写交给对话模块。`--debug` 还会把识别诊断打印到控制台。
 
 ### 其他多语言版本
 
-Kinveil 默认使用 Small。加载器也兼容 Sherpa-ONNX 导出的 Base 多语言
+使用 Whisper 时推荐 Small。加载器也兼容 Sherpa-ONNX 导出的 Base 多语言
 INT8 模型，可通过 `--whisper-model-dir` 指定，但准确率通常低于 Small。
 
 | 版本 | 参数量 | INT8 运行文件约占用 | 相对速度 | 建议用途 |
 | --- | ---: | ---: | ---: | --- |
 | Base | 74M | 161 MB | 较快 | 资源受限设备 |
-| Small | 244M | 375 MB | 较慢 | Kinveil 默认，更重视中文准确率 |
+| Small | 244M | 375 MB | 较慢 | 对中文准确率要求较高 |
 
 这里的速度比例来自 OpenAI 公布的跨型号相对速度，只能用于估算；实际
 ONNX CPU 延迟需要在目标 Mac 上用相同录音测量。模型文件来源：

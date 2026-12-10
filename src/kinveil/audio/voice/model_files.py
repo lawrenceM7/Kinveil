@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import tarfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -136,6 +137,33 @@ DEFAULT_PARAFORMER_MODELS = (
     ),
 )
 
+_ZIPFORMER_SOURCE = "https://huggingface.co/csukuangfj/sherpa-onnx-zipformer-en-2023-06-26"
+_ZIPFORMER_REVISION = "11a70a47ec5fd969c17b8d0818681d222a147781"
+DEFAULT_ZIPFORMER_MODELS = tuple(
+    VoiceModelSpec(
+        filename=filename,
+        url=f"{_ZIPFORMER_SOURCE}/resolve/{_ZIPFORMER_REVISION}/{filename}",
+        sha256=sha256,
+        license_name="Apache-2.0 (icefall LibriSpeech Zipformer)",
+        source_url=_ZIPFORMER_SOURCE,
+    )
+    for filename, sha256 in (
+        (
+            "encoder-epoch-99-avg-1.int8.onnx",
+            "52a48f46c17b19a36fe3927c4d59479bb16eeb2493313ed82c4bf775c2cb8bc8",
+        ),
+        (
+            "decoder-epoch-99-avg-1.onnx",
+            "8740937f38aeb155e7ccc0623fe4053d10b9db36a0d4f264e79d7a6debe2246a",
+        ),
+        (
+            "joiner-epoch-99-avg-1.int8.onnx",
+            "48de5d6467a2ab1e72cb5c4d828330be06524d877bc458118b6a4198ca031357",
+        ),
+        ("tokens.txt", "49e3c2646595fd907228b3c6787069658f67b17377c60aeb8619c4551b2316fb"),
+    )
+)
+
 
 def install_default_voice_models(
     directory: Path,
@@ -215,10 +243,22 @@ def install_paraformer_model(
     return directory
 
 
+def install_zipformer_model(directory: Path, *, accept_model_license: bool) -> Path:
+    """Install the hash-pinned English Zipformer runtime files."""
+    install_default_voice_models(
+        directory,
+        accept_model_licenses=accept_model_license,
+        specs=DEFAULT_ZIPFORMER_MODELS,
+        archive_spec=None,
+    )
+    return directory
+
+
 def voice_model_license_summary(
     specs: Iterable[VoiceModelSpec] = DEFAULT_VOICE_MODELS,
     archive_spec: ArchivedVoiceModelSpec | None = DEFAULT_OVERLAP_MODEL,
     transcription_specs: Iterable[VoiceModelSpec] = DEFAULT_PARAFORMER_MODELS,
+    english_specs: Iterable[VoiceModelSpec] = DEFAULT_ZIPFORMER_MODELS,
 ) -> str:
     entries = [
         f"{spec.filename}: {spec.license_name} ({spec.source_url})" for spec in specs
@@ -232,6 +272,10 @@ def voice_model_license_summary(
     if transcription:
         first = transcription[0]
         entries.append(f"Paraformer Chinese/English INT8: {first.license_name} ({first.source_url})")
+    english = tuple(english_specs)
+    if english:
+        first = english[0]
+        entries.append(f"Zipformer English INT8: {first.license_name} ({first.source_url})")
     return "; ".join(entries)
 
 
@@ -285,10 +329,28 @@ def _install_archived_model(
 
 
 def _download(spec: VoiceModelSpec, destination: Path) -> None:
-    request = Request(spec.url, headers={"User-Agent": "Kinveil/0.1"})
-    with urlopen(request, timeout=60) as response, destination.open("wb") as output:
-        while chunk := response.read(1024 * 1024):
-            output.write(chunk)
+    headers = {"User-Agent": "Kinveil/0.1", "Accept-Encoding": "identity"}
+    expected_size = None
+    with destination.open("wb") as output:
+        for _ in range(3):
+            offset = output.tell()
+            request = Request(spec.url, headers=headers)
+            if offset:
+                request.add_header("Range", f"bytes={offset}-")
+            with urlopen(request, timeout=60) as response:
+                if response.status == 206:
+                    content_range = response.headers.get("Content-Range", "")
+                    if not content_range.startswith(f"bytes {offset}-"):
+                        raise OSError(f"unexpected download range for {spec.filename}")
+                else:
+                    output.seek(0)
+                    output.truncate()
+                    length = response.headers.get("Content-Length")
+                    expected_size = int(length) if length is not None else None
+                shutil.copyfileobj(response, output, length=1024 * 1024)
+            if expected_size is None or output.tell() == expected_size:
+                return
+    raise OSError(f"incomplete download for {spec.filename}")
 
 
 def _sha256(path: Path) -> str:

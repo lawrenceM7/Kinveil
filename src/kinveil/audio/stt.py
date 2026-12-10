@@ -129,23 +129,51 @@ class SherpaOnnxParaformerTranscriber:
         )
 
     def transcribe_samples(self, samples: np.ndarray, sample_rate: int) -> Transcript:
-        waveform = np.asarray(samples, dtype=np.float32).reshape(-1)
-        if sample_rate <= 0:
-            raise ValueError("sample_rate must be positive")
-        if waveform.size == 0 or not np.all(np.isfinite(waveform)):
-            raise ValueError("audio samples must be finite and non-empty")
-        duration = waveform.size / sample_rate
-        rms = float(np.sqrt(np.mean(np.square(waveform, dtype=np.float64))))
-        normalized = _normalize_asr_audio(waveform, rms)
-        stream = self._recognizer.create_stream()
-        stream.accept_waveform(sample_rate, normalized)
-        self._recognizer.decode_stream(stream)
-        return Transcript(
-            stream.result.text.strip(),
-            language="zh-en",
-            audio_duration=duration,
-            audio_rms=rms,
+        return _transcribe_offline(self._recognizer, samples, sample_rate, language="zh-en")
+
+
+class SherpaOnnxZipformerTranscriber:
+    """English-only offline transcription using the LibriSpeech Zipformer model."""
+
+    supports_rolling_preview = True
+
+    def __init__(self, model_directory: Path, *, num_threads: int = 2) -> None:
+        encoder = _find_model_file(model_directory, "encoder-epoch-99-avg-1.int8.onnx")
+        decoder = _find_model_file(model_directory, "decoder-epoch-99-avg-1.onnx")
+        joiner = _find_model_file(model_directory, "joiner-epoch-99-avg-1.int8.onnx")
+        tokens = _find_model_file(model_directory, "tokens.txt")
+        try:
+            import sherpa_onnx
+        except ImportError as exc:
+            raise RuntimeError("speech transcription requires Kinveil's voice extra") from exc
+        self._recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
+            encoder=str(encoder),
+            decoder=str(decoder),
+            joiner=str(joiner),
+            tokens=str(tokens),
+            num_threads=num_threads,
         )
+
+    def transcribe_samples(self, samples: np.ndarray, sample_rate: int) -> Transcript:
+        return _transcribe_offline(self._recognizer, samples, sample_rate, language="en")
+
+
+def _transcribe_offline(recognizer, samples: np.ndarray, rate: int, *, language: str) -> Transcript:
+    waveform = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if rate <= 0:
+        raise ValueError("sample_rate must be positive")
+    if waveform.size == 0 or not np.all(np.isfinite(waveform)):
+        raise ValueError("audio samples must be finite and non-empty")
+    rms = float(np.sqrt(np.mean(np.square(waveform, dtype=np.float64))))
+    stream = recognizer.create_stream()
+    stream.accept_waveform(rate, _normalize_asr_audio(waveform, rms))
+    recognizer.decode_stream(stream)
+    return Transcript(
+        stream.result.text.strip(),
+        language=language,
+        audio_duration=waveform.size / rate,
+        audio_rms=rms,
+    )
 
 
 def _normalize_asr_audio(
@@ -180,6 +208,6 @@ def _find_model_file(directory: Path, suffix: str) -> Path:
     matches = tuple(directory.glob(f"*{suffix}"))
     if len(matches) != 1:
         raise FileNotFoundError(
-            f"expected exactly one *{suffix} file in Whisper model directory: {directory}"
+            f"expected exactly one *{suffix} file in model directory: {directory}"
         )
     return matches[0]

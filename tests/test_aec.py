@@ -9,17 +9,17 @@ import pytest
 from kinveil.audio.aec import (
     AECUnavailableError,
     WEBRTC_APM_VERSION,
-    _resample_mono,
     aec_runtime_complete,
     install_webrtc_aec3,
 )
+from kinveil.audio.pcm import resample_mono
 from kinveil.cli import build_parser
 
 
 def test_render_reference_is_resampled_to_aec_rate() -> None:
     source = np.linspace(-1.0, 1.0, 240, dtype=np.float32)
 
-    result = _resample_mono(source, 24_000, 16_000)
+    result = resample_mono(source, 24_000, 16_000)
 
     assert result.shape == (160,)
     assert result.dtype == np.float32

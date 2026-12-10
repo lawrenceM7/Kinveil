@@ -4,6 +4,7 @@ import tarfile
 
 import pytest
 
+from kinveil.audio.voice import model_files
 from kinveil.audio.voice.model_files import (
     ArchivedVoiceModelSpec,
     VoiceModelSpec,
@@ -79,6 +80,35 @@ def test_model_install_rejects_changed_download(tmp_path):
 
     assert not (tmp_path / "test.onnx").exists()
     assert not (tmp_path / "test.onnx.download").exists()
+
+
+def test_model_install_resumes_a_truncated_http_download(monkeypatch, tmp_path):
+    content = b"0123456789"
+    responses = []
+    for status, headers, data in (
+        (200, {"Content-Length": "10"}, content[:6]),
+        (206, {"Content-Range": "bytes 6-9/10", "Content-Length": "4"}, content[6:]),
+    ):
+        response = io.BytesIO(data)
+        response.status = status
+        response.headers = headers
+        responses.append(response)
+    ranges = []
+
+    def open_response(request, *, timeout):
+        ranges.append(request.get_header("Range"))
+        return responses.pop(0)
+
+    monkeypatch.setattr(model_files, "urlopen", open_response)
+    (model,) = install_default_voice_models(
+        tmp_path,
+        accept_model_licenses=True,
+        specs=(_spec(content),),
+        archive_spec=None,
+    )
+
+    assert model.read_bytes() == content
+    assert ranges == [None, "bytes=6-"]
 
 
 def test_archived_overlap_model_is_hash_checked_and_safely_extracted(tmp_path):

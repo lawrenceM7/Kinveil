@@ -3,8 +3,7 @@
 set -euo pipefail
 
 # Download the models used by Kinveil's default camera + microphone session.
-# Existing model files are skipped. Default transcription files are pinned to
-# one upstream revision and verified before installation.
+# Existing model files are skipped. Both ASR packages are pinned and verified.
 
 readonly INSIGHTFACE_MODEL_DIR="${HOME}/.insightface/models/buffalo_l"
 readonly INSIGHTFACE_MODEL_URL="https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip"
@@ -21,7 +20,6 @@ readonly KINVEIL_MODEL_ROOT
 readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly KINVEIL_PYTHON="${KINVEIL_PYTHON:-python}"
 readonly VOICE_MODEL_DIR="${KINVEIL_MODEL_ROOT}/voice"
-readonly PARAFORMER_MODEL_DIR="${VOICE_MODEL_DIR}/sherpa-onnx-paraformer-zh-2024-03-09"
 readonly SEPARATION_MODEL_DIR="${VOICE_MODEL_DIR}/sepformer-wham"
 readonly TTS_MODEL_DIR="${KINVEIL_MODEL_ROOT}/tts/kokoro-multi-lang-v1_0"
 readonly TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/kinveil-models.XXXXXX")"
@@ -203,20 +201,9 @@ download_file \
 
 download_pyannote
 
-readonly PARAFORMER_REVISION="906992d326ebf0c5171cde675aa0902be9e5bc6c"
-readonly PARAFORMER_BASE_URL="https://huggingface.co/csukuangfj/sherpa-onnx-paraformer-zh-2024-03-09/resolve/${PARAFORMER_REVISION}"
-
-download_verified_file \
-  "${PARAFORMER_BASE_URL}/model.int8.onnx" \
-  "${PARAFORMER_MODEL_DIR}/model.int8.onnx" \
-  "90bc03034ae1bef9575f8cc798cd1519c8be8aa9e8b458a033e32017ff4d584c" \
-  "Paraformer Chinese/English INT8 model"
-
-download_verified_file \
-  "${PARAFORMER_BASE_URL}/tokens.txt" \
-  "${PARAFORMER_MODEL_DIR}/tokens.txt" \
-  "6c0e3b35cece259829e6cb5b8d90d13db88f61ea3a2953d11898e4b2bfd7a2e2" \
-  "Paraformer Chinese/English tokens"
+PYTHONPATH="${SCRIPT_DIR}/src${PYTHONPATH:+:${PYTHONPATH}}" \
+  "${KINVEIL_PYTHON}" -m kinveil.cli --data-dir "${KINVEIL_MODEL_ROOT%/models}" \
+  voices setup-asr-models --accept-model-licenses
 
 download_kokoro
 

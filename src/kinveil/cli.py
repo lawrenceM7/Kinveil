@@ -2,15 +2,21 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Callable
 from pathlib import Path
+from time import monotonic
+
+import numpy as np
 
 from kinveil.app import AppContainer
 from kinveil.audio import (
+    AudioTranscriber,
     WebRTCAEC3,
     aec_runtime_complete,
     SherpaOnnxKokoroTTS,
     SherpaOnnxParaformerTranscriber,
     SherpaOnnxWhisperTranscriber,
+    SherpaOnnxZipformerTranscriber,
     SoundDeviceAudioPlayer,
     SpeechOutputManager,
     SpeechOutputState,
@@ -19,6 +25,7 @@ from kinveil.audio import (
     install_webrtc_aec3,
     kokoro_model_license_summary,
 )
+from kinveil.audio.tts import DEFAULT_KOKORO_VOICE_ID, KOKORO_ENGLISH_VOICE_IDS
 from kinveil.audio.voice import (
     ActiveSpeakerResult,
     AdaptivePauseSegmenter,
@@ -37,14 +44,18 @@ from kinveil.audio.voice import (
     install_default_voice_models,
     install_paraformer_model,
     install_sepformer_model,
+    install_zipformer_model,
     voice_model_license_summary,
 )
+from kinveil.core import Settings
 from kinveil.llm import (
     BackgroundChatRunner,
     ChatConfigStore,
+    ChatConnectionError,
     ChatMessage,
     ChatSession,
     ChatSetupCancelledError,
+    ContextOverflowError,
     EncryptedSQLiteSecretStore,
     LLMRequest,
     OpenAICompatibleLanguageModel,
@@ -85,7 +96,14 @@ def build_parser() -> argparse.ArgumentParser:
     synthesize.add_argument("text", help="text to speak")
     synthesize.add_argument("--output", type=Path, required=True, help="output WAV path")
     synthesize.add_argument("--model-dir", type=Path, help="Kokoro model directory")
-    synthesize.add_argument("--voice-id", type=int, default=47)
+    synthesize.add_argument(
+        "--voice-id",
+        type=int,
+        default=DEFAULT_KOKORO_VOICE_ID,
+        choices=KOKORO_ENGLISH_VOICE_IDS,
+        metavar="ENGLISH_ID",
+        help="English Kokoro voice ID (0–27, default: 3)",
+    )
     synthesize.add_argument("--speed", type=float, default=1.0)
     tts_setup = tts_commands.add_parser(
         "setup-model", help="download the pinned multilingual Kokoro model"
@@ -155,14 +173,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     voice_revoke.add_argument("person_id")
     voice_commands.add_parser("list", help="list voice consent and template counts")
-    voice_setup = voice_commands.add_parser(
-        "setup-models", help="download pinned voice and debug transcription models"
-    )
-    voice_setup.add_argument(
-        "--accept-model-licenses",
-        action="store_true",
-        help="accept the listed third-party model licenses",
-    )
+    for command, help_text in (
+        ("setup-models", "download pinned voice and English/Chinese transcription models"),
+        ("setup-asr-models", "download only the English Zipformer and Chinese Paraformer models"),
+    ):
+        model_setup = voice_commands.add_parser(command, help=help_text)
+        model_setup.add_argument(
+            "--accept-model-licenses",
+            action="store_true",
+            help="accept the listed third-party model licenses",
+        )
     separation_setup = voice_commands.add_parser(
         "setup-separation-model",
         help="download the optional two-speaker SepFormer model",
@@ -195,12 +215,18 @@ def _add_session_arguments(parser: argparse.ArgumentParser, *, include_debug: bo
         type=Path,
         help="local SpeechBrain SepFormer model directory",
     )
-    parser.add_argument(
+    asr = parser.add_mutually_exclusive_group()
+    asr.add_argument(
+        "--asr-language",
+        choices=("en", "zh"),
+        help="use English Zipformer (default for start) or Chinese/English Paraformer",
+    )
+    asr.add_argument(
         "--paraformer-model-dir",
         type=Path,
         help="local sherpa-onnx Chinese/English Paraformer directory",
     )
-    parser.add_argument(
+    asr.add_argument(
         "--whisper-model-dir",
         type=Path,
         help="local sherpa-onnx Whisper directory",
@@ -208,16 +234,23 @@ def _add_session_arguments(parser: argparse.ArgumentParser, *, include_debug: bo
     parser.add_argument(
         "--transcription-language",
         default="",
-        help="Whisper fallback language code; Paraformer is fixed to Chinese/English",
+        help="language code for a custom Whisper model",
     )
     parser.add_argument(
         "--no-streaming-preview",
         action="store_true",
-        help="disable rolling partial/stable Paraformer transcription",
+        help="disable rolling partial/stable ASR transcription",
     )
     parser.add_argument("--output-device", help="speaker device index or name")
     parser.add_argument("--tts-model-dir", type=Path, help="local Kokoro model directory")
-    parser.add_argument("--tts-voice-id", type=int, default=47)
+    parser.add_argument(
+        "--tts-voice-id",
+        type=int,
+        default=DEFAULT_KOKORO_VOICE_ID,
+        choices=KOKORO_ENGLISH_VOICE_IDS,
+        metavar="ENGLISH_ID",
+        help="English Kokoro voice ID (0–27, default: 3)",
+    )
     parser.add_argument("--tts-speed", type=float, default=1.0)
     parser.add_argument(
         "--aec-delay-ms",
@@ -249,12 +282,21 @@ def _add_session_arguments(parser: argparse.ArgumentParser, *, include_debug: bo
             action="store_true",
             help="transcribe recognized speech and print it to the console",
         )
+        parser.add_argument(
+            "--text-input",
+            action="store_true",
+            help="with --debug, type chat messages and hear the replies without camera or mic",
+        )
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    from kinveil.core import Settings
-
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if getattr(args, "text_input", False):
+        if not args.debug:
+            parser.error("--text-input requires --debug")
+        if args.no_tts:
+            parser.error("--text-input requires TTS; remove --no-tts")
     settings = Settings.default()
     if args.data_dir:
         settings = Settings(data_dir=args.data_dir)
@@ -308,6 +350,27 @@ def main(argv: list[str] | None = None) -> int:
         print(response.text)
         return 0
 
+    if args.command == "voices" and args.voice_command in {"setup-models", "setup-asr-models"}:
+        all_voice_models = args.voice_command == "setup-models"
+        if not args.accept_model_licenses:
+            print(
+                voice_model_license_summary() if all_voice_models
+                else voice_model_license_summary(specs=(), archive_spec=None)
+            )
+            raise SystemExit("review the licenses, then rerun with --accept-model-licenses")
+        if all_voice_models:
+            for model in install_default_voice_models(
+                settings.voice_model_dir, accept_model_licenses=True
+            ):
+                print(f"Installed {model}")
+        for label, installer, directory in (
+            ("English Zipformer", install_zipformer_model, settings.voice_zipformer_model_dir),
+            ("Chinese Paraformer", install_paraformer_model, settings.voice_paraformer_model_dir),
+        ):
+            print(f"Checking or downloading {label}...", flush=True)
+            print(f"Ready at {installer(directory, accept_model_license=True)}")
+        return 0
+
     container = AppContainer.build(settings)
 
     if args.command == "tts":
@@ -347,6 +410,15 @@ def main(argv: list[str] | None = None) -> int:
                 configured = prepare_session_chat(container.chat_configs)
             except ChatSetupCancelledError as exc:
                 raise SystemExit(str(exc)) from None
+            if args.text_input:
+                session = ChatSession(
+                    OpenAICompatibleLanguageModel(configured.config, configured.api_key),
+                    container.llm_context,
+                    container.memories,
+                )
+                tts_model_directory = _resolve_tts_model_directory(args, settings.tts_model_dir)
+                with _build_speech_output(args, tts_model_directory) as output:
+                    return _run_text_debug(session, output)
         sensing_allowed = args.allow_local_sensing or _confirm(
             "Allow Kinveil to use the camera and microphone for local face, voice, "
             "and lip-motion analysis; keep the 10 most recent unknown face embeddings; "
@@ -362,6 +434,7 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(
                 "voice models are missing; run: kinveil voices setup-models --accept-model-licenses"
             )
+        transcriber = _create_session_transcriber(args, settings)
         face_backend = InsightFaceBackend(settings.face_model, settings.detector_size)
         presence = PresenceEngine(
             face_backend,
@@ -388,48 +461,13 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif debug:
             print("[multi-speaker] local SepFormer two-speaker separation enabled")
-        whisper_model_dir = args.whisper_model_dir
         needs_transcription = args.command == "start" or debug
-        paraformer_model_dir = args.paraformer_model_dir or (
-            settings.voice_paraformer_model_dir
-            if needs_transcription and whisper_model_dir is None
-            else None
-        )
-        if (
-            needs_transcription
-            and (paraformer_model_dir is None or not paraformer_model_dir.is_dir())
-            and whisper_model_dir is None
-        ):
-            raise SystemExit(
-                "transcription model is missing; run: kinveil voices setup-models "
-                "--accept-model-licenses, or pass --paraformer-model-dir/--whisper-model-dir"
-            )
-        transcriber = (
-            SherpaOnnxParaformerTranscriber(paraformer_model_dir)
-            if paraformer_model_dir is not None and paraformer_model_dir.is_dir()
-            else SherpaOnnxWhisperTranscriber(
-                whisper_model_dir,
-                language=args.transcription_language,
-            )
-            if whisper_model_dir
-            else None
-        )
         device = int(args.device) if args.device and args.device.isdigit() else args.device
-        output_device = (
-            int(args.output_device)
-            if args.output_device and args.output_device.isdigit()
-            else args.output_device
-        )
         speech_output = None
         echo_canceller = None
         assistant_audio_meter = AssistantAudioMeter()
         if configured is not None and not args.no_tts:
-            tts_model_directory = args.tts_model_dir or settings.tts_model_dir
-            if not tts_model_directory.is_dir():
-                raise SystemExit(
-                    "Kokoro TTS model is missing; run: kinveil tts setup-model "
-                    "--accept-model-license, pass --tts-model-dir, or use --no-tts"
-                )
+            tts_model_directory = _resolve_tts_model_directory(args, settings.tts_model_dir)
             if not args.no_aec and aec_runtime_complete(settings.aec_runtime_dir):
                 echo_canceller = WebRTCAEC3(
                     settings.aec_runtime_dir,
@@ -444,22 +482,13 @@ def main(argv: list[str] | None = None) -> int:
             elif not args.no_aec:
                 print("[AEC3] not installed; using playback echo gate")
 
-            def handle_render_audio(samples, sample_rate: int) -> None:
+            def handle_render_audio(samples: np.ndarray, sample_rate: int) -> None:
                 assistant_audio_meter.observe(samples, sample_rate)
                 if echo_canceller is not None:
                     echo_canceller.feed_render(samples, sample_rate)
 
-            speech_output = SpeechOutputManager(
-                SherpaOnnxKokoroTTS(
-                    tts_model_directory,
-                    default_voice_id=args.tts_voice_id,
-                    speed=args.tts_speed,
-                ),
-                SoundDeviceAudioPlayer(
-                    device=output_device,
-                    on_render_audio=handle_render_audio,
-                ),
-                on_error=lambda exc: print(f"[tts error] {exc}"),
+            speech_output = _build_speech_output(
+                args, tts_model_directory, on_render_audio=handle_render_audio
             )
         chat_runner = None
         speech_streams = {}
@@ -589,21 +618,6 @@ def main(argv: list[str] | None = None) -> int:
                 accept_model_license=True,
             )
             print(f"Installed {installed}")
-            return 0
-        if args.voice_command == "setup-models":
-            if not args.accept_model_licenses:
-                print(voice_model_license_summary())
-                raise SystemExit("review the licenses, then rerun with --accept-model-licenses")
-            for model in install_default_voice_models(
-                settings.voice_model_dir,
-                accept_model_licenses=True,
-            ):
-                print(f"Installed {model}")
-            transcription_model = install_paraformer_model(
-                settings.voice_paraformer_model_dir,
-                accept_model_license=True,
-            )
-            print(f"Installed {transcription_model}")
             return 0
         if args.voice_command == "revoke":
             if not container.voices.revoke_consent(args.person_id):
@@ -780,6 +794,100 @@ def _print_debug_turn(turn: UserTurn) -> None:
     metrics.append(f"identity={turn.identity_status}")
     metrics.append(f"lip={turn.lip_score:.3f}")
     print(f"[final][{turn.label}] {turn.text} ({'; '.join(metrics)})")
+
+
+def _create_session_transcriber(
+    args: argparse.Namespace, settings: Settings
+) -> AudioTranscriber | None:
+    if args.whisper_model_dir is not None:
+        return SherpaOnnxWhisperTranscriber(
+            args.whisper_model_dir, language=args.transcription_language
+        )
+    if args.paraformer_model_dir is not None:
+        if not args.paraformer_model_dir.is_dir():
+            raise SystemExit(f"Paraformer model directory not found: {args.paraformer_model_dir}")
+        return SherpaOnnxParaformerTranscriber(args.paraformer_model_dir)
+    if args.command != "start" and args.asr_language is None:
+        return None
+    try:
+        if args.asr_language == "zh":
+            return SherpaOnnxParaformerTranscriber(settings.voice_paraformer_model_dir)
+        return SherpaOnnxZipformerTranscriber(settings.voice_zipformer_model_dir)
+    except FileNotFoundError as exc:
+        raise SystemExit(
+            f"{exc}\nInstall both ASR models with: "
+            "kinveil voices setup-asr-models --accept-model-licenses"
+        ) from None
+
+
+def _resolve_tts_model_directory(args: argparse.Namespace, default: Path) -> Path:
+    directory = args.tts_model_dir or default
+    if not directory.is_dir():
+        raise SystemExit(
+            "Kokoro TTS model is missing; run: kinveil tts setup-model "
+            "--accept-model-license or pass --tts-model-dir"
+        )
+    return directory
+
+
+def _build_speech_output(
+    args: argparse.Namespace,
+    model_directory: Path,
+    *,
+    on_render_audio: Callable[[np.ndarray, int], None] | None = None,
+) -> SpeechOutputManager:
+    device = args.output_device
+    if device and device.isdigit():
+        device = int(device)
+    return SpeechOutputManager(
+        SherpaOnnxKokoroTTS(
+            model_directory,
+            default_voice_id=args.tts_voice_id,
+            speed=args.tts_speed,
+        ),
+        SoundDeviceAudioPlayer(device=device, on_render_audio=on_render_audio),
+        on_error=lambda exc: print(f"[tts error] {exc}"),
+    )
+
+
+def _run_text_debug(session: ChatSession, speech_output: SpeechOutputManager) -> int:
+    print("Text input mode. Replies are spoken in English. /quit, Ctrl+D or Ctrl+C to exit.")
+    try:
+        while True:
+            text = input("You > ").strip()
+            if text == "/quit":
+                break
+            if not text:
+                continue
+            now = monotonic()
+            turn = UserTurn(
+                person_id=None,
+                label="Console",
+                text=text,
+                started_at=now,
+                ended_at=now,
+                identity_status="transient",
+                segment_count=0,
+                language=None,
+                audio_duration=0.0,
+                audio_rms=None,
+                lip_score=0.0,
+                attribution_reasons=(),
+                subject_ref="debug-console",
+            )
+            stream = speech_output.open_stream()
+            try:
+                response = session.respond(turn, on_delta=stream.feed)
+            except (ChatConnectionError, ContextOverflowError) as exc:
+                speech_output.interrupt()
+                print(f"[chat error] {exc}")
+                continue
+            stream.close()
+            _print_chat_response(turn, response)
+            speech_output.wait_until_idle()
+    except (EOFError, KeyboardInterrupt):
+        print()
+    return 0
 
 
 def _print_chat_response(turn: UserTurn, text: str) -> None:
