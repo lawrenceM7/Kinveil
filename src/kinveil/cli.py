@@ -44,7 +44,7 @@ from kinveil.audio.voice import (
     install_default_voice_models,
     install_paraformer_model,
     install_sepformer_model,
-    install_zipformer_model,
+    install_whisper_model,
     voice_model_license_summary,
 )
 from kinveil.core import Settings
@@ -175,7 +175,7 @@ def build_parser() -> argparse.ArgumentParser:
     voice_commands.add_parser("list", help="list voice consent and template counts")
     for command, help_text in (
         ("setup-models", "download pinned voice and English/Chinese transcription models"),
-        ("setup-asr-models", "download only the English Zipformer and Chinese Paraformer models"),
+        ("setup-asr-models", "download only the English Whisper and Chinese Paraformer models"),
     ):
         model_setup = voice_commands.add_parser(command, help=help_text)
         model_setup.add_argument(
@@ -219,7 +219,7 @@ def _add_session_arguments(parser: argparse.ArgumentParser, *, include_debug: bo
     asr.add_argument(
         "--asr-language",
         choices=("en", "zh"),
-        help="use English Zipformer (default for start) or Chinese/English Paraformer",
+        help="use Whisper in English mode (default for start) or Chinese/English Paraformer",
     )
     asr.add_argument(
         "--paraformer-model-dir",
@@ -230,6 +230,11 @@ def _add_session_arguments(parser: argparse.ArgumentParser, *, include_debug: bo
         "--whisper-model-dir",
         type=Path,
         help="local sherpa-onnx Whisper directory",
+    )
+    asr.add_argument(
+        "--zipformer-model-dir",
+        type=Path,
+        help="local sherpa-onnx English Zipformer directory for rolling previews",
     )
     parser.add_argument(
         "--transcription-language",
@@ -364,7 +369,7 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 print(f"Installed {model}")
         for label, installer, directory in (
-            ("English Zipformer", install_zipformer_model, settings.voice_zipformer_model_dir),
+            ("Whisper Small", install_whisper_model, settings.voice_transcription_model_dir),
             ("Chinese Paraformer", install_paraformer_model, settings.voice_paraformer_model_dir),
         ):
             print(f"Checking or downloading {label}...", flush=True)
@@ -803,6 +808,8 @@ def _create_session_transcriber(
         return SherpaOnnxWhisperTranscriber(
             args.whisper_model_dir, language=args.transcription_language
         )
+    if args.zipformer_model_dir is not None:
+        return SherpaOnnxZipformerTranscriber(args.zipformer_model_dir)
     if args.paraformer_model_dir is not None:
         if not args.paraformer_model_dir.is_dir():
             raise SystemExit(f"Paraformer model directory not found: {args.paraformer_model_dir}")
@@ -812,7 +819,9 @@ def _create_session_transcriber(
     try:
         if args.asr_language == "zh":
             return SherpaOnnxParaformerTranscriber(settings.voice_paraformer_model_dir)
-        return SherpaOnnxZipformerTranscriber(settings.voice_zipformer_model_dir)
+        return SherpaOnnxWhisperTranscriber(
+            settings.voice_transcription_model_dir, language="en", overlap_seconds=0.0
+        )
     except FileNotFoundError as exc:
         raise SystemExit(
             f"{exc}\nInstall both ASR models with: "

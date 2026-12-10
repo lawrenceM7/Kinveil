@@ -10,9 +10,9 @@ change slightly across filesystem formats.
 | Voice identity | 3D-Speaker CAM++ | one ONNX file | 28.3 MB |
 | Overlap detection | Pyannote Segmentation 3.0 | one ONNX file | 5.7 MB |
 | Two-speaker separation | SpeechBrain SepFormer WHAM | inference checkpoints | 113 MB |
-| Default speech-to-text | Zipformer English INT8 | encoder, decoder, joiner, tokens | 71 MB |
+| Default speech-to-text | Whisper Small INT8 in English mode | encoder, decoder, tokens | 375 MB |
 | Mandarin or mixed Chinese/English speech-to-text | Paraformer Chinese/English INT8 | model and tokens | 217 MB |
-| Multilingual STT fallback | Whisper Small multilingual INT8 | encoder, decoder, tokens | 375 MB |
+| Optional English speech-to-text with rolling previews | Zipformer English INT8 | encoder, decoder, joiner, tokens | 71 MB |
 | Text-to-speech | Kokoro multi-lang v1.0 | model, voices, lexicons | about 350 MB |
 
 `download_models.sh` installs both ASR models and the Kokoro multilingual TTS
@@ -71,10 +71,11 @@ normal audio processing. New replies supersede any queued older reply.
 ## Primary runtime command
 
 `kinveil start` is the combined production entry point for camera, microphone,
-and local spoken replies. It defaults to English-only Zipformer. Pass
-`--asr-language zh` to use the retained Mandarin/English Paraformer. Both run
-rolling best-effort recognition while speech is active and emit `partial` or
-`stable` hypotheses approximately every 800 ms. `kinveil start --debug` prints
+and local spoken replies. It defaults to Whisper Small in English mode, which
+produces a final transcript after each speech segment. Pass `--asr-language zh`
+for Mandarin/English Paraformer or `--zipformer-model-dir PATH` for optional
+English Zipformer. Those models can emit rolling `partial` or `stable`
+hypotheses approximately every 800 ms. `kinveil start --debug` prints
 those hypotheses and the attributed `final` turn. Debug transcription remains
 local and is not persisted; only `final` text is eligible for chat and memory processing.
 

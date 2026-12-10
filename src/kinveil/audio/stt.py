@@ -87,9 +87,11 @@ class SherpaOnnxWhisperTranscriber:
         result = stream.result
         language = getattr(result, "lang", None) or getattr(result, "language", None)
         self._observe_language(language, original_duration)
-        text = _remove_repeated_context(self._previous_text, result.text.strip())
-        if text:
-            self._previous_text = result.text.strip()
+        text = result.text.strip()
+        if tail_size:
+            text = _remove_repeated_context(self._previous_text, text)
+            if text:
+                self._previous_text = result.text.strip()
         rms = float(np.sqrt(np.mean(np.square(waveform, dtype=np.float64))))
         return Transcript(
             text,

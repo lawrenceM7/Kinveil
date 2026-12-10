@@ -6,6 +6,7 @@ import pytest
 
 from kinveil.audio.stt import (
     SherpaOnnxParaformerTranscriber,
+    SherpaOnnxWhisperTranscriber,
     _find_model_file,
     _normalize_asr_audio,
     _remove_repeated_context,
@@ -35,6 +36,36 @@ def test_repeated_text_from_audio_overlap_is_removed():
 
 def test_distinct_adjacent_text_is_preserved():
     assert _remove_repeated_context("你好", "你知道我是谁吗") == "你知道我是谁吗"
+
+
+def test_whisper_without_overlap_keeps_independent_repeated_questions(monkeypatch, tmp_path):
+    for name in ("small-encoder.int8.onnx", "small-decoder.int8.onnx", "small-tokens.txt"):
+        (tmp_path / name).touch()
+    lengths = []
+
+    class Stream:
+        result = SimpleNamespace(text="What is a dish?")
+
+        def accept_waveform(self, sample_rate, samples):
+            assert sample_rate == 16_000
+            lengths.append(len(samples))
+
+    def from_whisper(**options):
+        assert options["language"] == "en"
+        assert options["task"] == "transcribe"
+        return SimpleNamespace(create_stream=Stream, decode_stream=lambda _: None)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "sherpa_onnx",
+        SimpleNamespace(OfflineRecognizer=SimpleNamespace(from_whisper=from_whisper)),
+    )
+    model = SherpaOnnxWhisperTranscriber(tmp_path, language="en", overlap_seconds=0.0)
+    samples = np.zeros(16_000, dtype=np.float32)
+
+    assert model.transcribe_samples(samples, 16_000).text == "What is a dish?"
+    assert model.transcribe_samples(samples, 16_000).text == "What is a dish?"
+    assert lengths == [16_000, 16_000]
 
 
 def test_quiet_asr_audio_receives_bounded_gain_without_clipping():

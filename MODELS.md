@@ -11,9 +11,9 @@
 | Silero VAD | 判断何时有人说话 | `kinveil voices setup-models` | 约 0.6 MB |
 | Pyannote Segmentation 3.0 | 重叠语音检测 | `kinveil voices setup-models` | 约 5.7 MB |
 | SpeechBrain SepFormer WHAM | 双人重叠语音分离 | `download_models.sh`（需先安装 separation 依赖） | 约 113 MB |
-| Zipformer English INT8 | 默认语音转文字，仅英语 | `kinveil voices setup-asr-models` | 约 71 MB |
+| Whisper Small INT8 | 默认语音转文字，固定英文模式 | `kinveil voices setup-asr-models` | 约 375 MB |
 | Paraformer Chinese/English INT8 | 中文语音转文字，兼容中英混说 | `kinveil voices setup-asr-models` | 约 217 MB |
-| Whisper Small Multilingual INT8 | 多语言后备语音转文字 | 通过已有路径指定 | 约 375 MB |
+| Zipformer English INT8 | 可选英文语音转文字，支持滚动预览 | 通过已有路径指定 | 约 71 MB |
 | Kokoro Multi-Lang v1.0 | 本地文字转语音 | 当前需要手动下载，可选 | 约 350 MB |
 
 全部可选模型都安装时，模型文件合计约 **1.2–1.4 GB**。这不包括 Python、ONNX Runtime、PyTorch、SpeechBrain 等运行库；启用 SepFormer 后，相关 Python 运行库还可能占用约 **0.5–1.5 GB**。
@@ -104,7 +104,7 @@ Kinveil 自己管理的模型默认保存在：
 kinveil voices setup-models --accept-model-licenses
 ```
 
-命令会下载 CAMPPlus、Silero VAD、Pyannote Segmentation 3.0、英文 Zipformer 和中文 Paraformer，并通过固定的 SHA-256 检查文件是否完整。
+命令会下载 CAMPPlus、Silero VAD、Pyannote Segmentation 3.0、用于英文的 Whisper Small 和用于中文的 Paraformer，并通过固定的 SHA-256 检查文件是否完整。
 
 ## 5. SpeechBrain SepFormer WHAM（默认双人分离模型）
 
@@ -138,9 +138,9 @@ Hugging Face 缓存中可能会保留另一份下载文件，因此磁盘实际�
 kinveil voices setup-asr-models --accept-model-licenses
 ```
 
-### Zipformer English INT8（默认）
+### Zipformer English INT8（可选）
 
-- **用途：** `kinveil start` 默认选择此模型，仅识别英语，无需自动检测语言。下载完成后可离线运行。
+- **用途：** 使用已有模型时，可传入 `--zipformer-model-dir PATH` 启用英文滚动预览。
 - **模型来源：** [Sherpa-ONNX Zipformer en 2023-06-26](https://huggingface.co/csukuangfj/sherpa-onnx-zipformer-en-2023-06-26)
 - **Kinveil 固定版本：** `11a70a47ec5fd969c17b8d0818681d222a147781`
 - **默认目录：** `~/Library/Application Support/Kinveil/models/voice/sherpa-onnx-zipformer-en-2023-06-26/`
@@ -160,11 +160,12 @@ kinveil voices setup-asr-models --accept-model-licenses
 kinveil start --debug --asr-language zh
 ```
 
-## 7. Whisper Small Multilingual INT8（多语言后备）
+## 7. Whisper Small INT8（默认英文）
 
-- **状态：** 不再默认下载；已有模型仍可通过 `--whisper-model-dir` 显式使用。
-- **用途：** 完全在本地把语音转换成文字。`kinveil start --debug` 会把识别到的文字输出到控制台。
+- **状态：** 由模型安装脚本下载，已有文件通过校验后直接复用。
+- **用途：** 复用 Kinveil 最初采用的多语言 Whisper Small 权重。`kinveil start` 固定英文转写，在一段语音结束后生成带标点的结果。
 - **模型来源：** [Sherpa-ONNX Whisper Small](https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small)
+- **Kinveil 固定版本：** `8f3c18b358db4d1f2fc1eae49d75cd20989e4309`
 - **默认目录：** `~/Library/Application Support/Kinveil/models/voice/sherpa-onnx-whisper-small/`
 - **许可证：** Whisper 模型为 MIT；使用和分发时也应保留下载包内的第三方声明。
 
@@ -179,10 +180,10 @@ Kinveil 运行时至少需要以下文件：
 
 Kinveil 直接下载并校验上面三个运行文件，不下载额外的 FP32 模型。
 
-指定模型目录启动：
+指定其他 Whisper 目录时，可同时固定语言。省略 `--transcription-language` 时，自定义 Whisper 路径使用语言自动检测。
 
 ```bash
-kinveil start --debug --whisper-model-dir /path/to/sherpa-onnx-whisper-small
+kinveil start --debug --whisper-model-dir /path/to/sherpa-onnx-whisper-small --transcription-language en
 ```
 
 普通的 `kinveil start` 会将最终转写交给对话模块。`--debug` 还会把识别诊断打印到控制台。

@@ -132,7 +132,7 @@ identity pipeline and is the only source of a `final` user turn.
 ## Local speech-to-text
 
 Kinveil can transcribe each clean or separated source with a local model.
-`kinveil start` uses English-only Zipformer by default. Pass `--asr-language zh`
+`kinveil start` uses Whisper Small in English mode by default. Pass `--asr-language zh`
 to use Paraformer for Mandarin or mixed Chinese and English.
 `kinveil session watch` supports the same language options for optional transcription and accepts
 an existing multilingual Whisper model through `--whisper-model-dir PATH`.

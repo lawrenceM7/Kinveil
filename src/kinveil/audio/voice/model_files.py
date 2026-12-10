@@ -258,7 +258,7 @@ def voice_model_license_summary(
     specs: Iterable[VoiceModelSpec] = DEFAULT_VOICE_MODELS,
     archive_spec: ArchivedVoiceModelSpec | None = DEFAULT_OVERLAP_MODEL,
     transcription_specs: Iterable[VoiceModelSpec] = DEFAULT_PARAFORMER_MODELS,
-    english_specs: Iterable[VoiceModelSpec] = DEFAULT_ZIPFORMER_MODELS,
+    english_specs: Iterable[VoiceModelSpec] = DEFAULT_TRANSCRIPTION_MODELS,
 ) -> str:
     entries = [
         f"{spec.filename}: {spec.license_name} ({spec.source_url})" for spec in specs
@@ -275,7 +275,7 @@ def voice_model_license_summary(
     english = tuple(english_specs)
     if english:
         first = english[0]
-        entries.append(f"Zipformer English INT8: {first.license_name} ({first.source_url})")
+        entries.append(f"Whisper Small INT8: {first.license_name} ({first.source_url})")
     return "; ".join(entries)
 
 

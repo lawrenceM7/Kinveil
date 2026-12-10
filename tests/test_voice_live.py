@@ -254,7 +254,9 @@ def test_session_asr_defaults_to_english_with_an_explicit_chinese_switch(
 ):
     settings = Settings(tmp_path)
     parser = build_parser()
-    monkeypatch.setattr(cli, "SherpaOnnxZipformerTranscriber", lambda path: ("zipformer", path))
+    monkeypatch.setattr(
+        cli, "SherpaOnnxWhisperTranscriber", lambda path, **options: ("whisper", path, options)
+    )
     monkeypatch.setattr(cli, "SherpaOnnxParaformerTranscriber", lambda path: ("paraformer", path))
 
     default = parser.parse_args(["start", "--debug"])
@@ -262,8 +264,9 @@ def test_session_asr_defaults_to_english_with_an_explicit_chinese_switch(
     watch = parser.parse_args(["session", "watch"])
 
     assert cli._create_session_transcriber(default, settings) == (
-        "zipformer",
-        settings.voice_zipformer_model_dir,
+        "whisper",
+        settings.voice_transcription_model_dir,
+        {"language": "en", "overlap_seconds": 0.0},
     )
     assert cli._create_session_transcriber(chinese, settings) == (
         "paraformer",
@@ -294,13 +297,13 @@ def test_asr_setup_installs_both_language_models(monkeypatch, tmp_path):
         installed["zh"] = path
         return path
 
-    monkeypatch.setattr(cli, "install_zipformer_model", install_english)
+    monkeypatch.setattr(cli, "install_whisper_model", install_english)
     monkeypatch.setattr(cli, "install_paraformer_model", install_chinese)
 
     args = ["--data-dir", str(tmp_path), "voices", "setup-asr-models", "--accept-model-licenses"]
     assert cli.main(args) == 0
     assert installed == {
-        "en": settings.voice_zipformer_model_dir,
+        "en": settings.voice_transcription_model_dir,
         "zh": settings.voice_paraformer_model_dir,
     }
 

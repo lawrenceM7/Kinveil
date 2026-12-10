@@ -152,7 +152,7 @@ kinveil voices setup-models --accept-model-licenses
 
 The setup command prints the third-party model licenses unless the acceptance
 flag is present. It downloads the 3D-Speaker CAM++ embedding model, Silero VAD,
-Pyannote Segmentation, English Zipformer and Chinese/English Paraformer. Every
+Pyannote Segmentation, Whisper Small for English and Paraformer for Mandarin. Every
 archive and installed model file is checked against a fixed SHA-256 hash.
 
 Listen without persisting unknown speakers:
@@ -246,7 +246,7 @@ to the terminal, use:
 kinveil start --debug
 ```
 
-`kinveil start` uses the English-only Zipformer model, prints the assistant
+`kinveil start` runs Whisper Small in English transcription mode, prints the assistant
 reply, and speaks it through the local English Kokoro voice. `--debug` adds
 speaker-attributed transcription diagnostics. Use `--no-tts` for text-only
 output. `./download_models.sh` and
@@ -257,9 +257,10 @@ Chinese ASR models. To install just those two models, use
 To use the previously tested Paraformer for Mandarin and mixed Chinese/English
 speech, run `kinveil start --debug --asr-language zh`. This option selects only
 the recognizer. Replies and speech output are still in English. To load an
-existing custom model directory, use `--paraformer-model-dir PATH` or
-`--whisper-model-dir PATH`.
+existing custom model directory, use `--paraformer-model-dir PATH`,
+`--whisper-model-dir PATH`, or `--zipformer-model-dir PATH`.
 
+Whisper produces a final transcript after each speech segment. Optional
 Zipformer and Paraformer produce best-effort `partial` and `stable` hypotheses
 about every 800 ms while the user is speaking. These previews are displayed or
 printed but never sent to the LLM, stored as memory, or used to update a voice
