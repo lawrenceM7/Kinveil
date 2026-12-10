@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import queue
+import sys
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ import numpy as np
 
 from kinveil.audio.stt import AudioTranscriber, Transcript
 from kinveil.audio.aec import EchoCanceller
+from kinveil.ui import KinveilSessionView
 from kinveil.vision.face import PresenceEngine, TrackSnapshot
 
 from .active_speaker import (
@@ -112,6 +114,8 @@ class AudioVisualSessionRunner:
         on_turn: Callable[[UserTurn], None] | None = None,
         on_user_speech_start: Callable[[], None] | None = None,
         assistant_speaking: Callable[[], bool] | None = None,
+        assistant_visual_active: Callable[[], bool] | None = None,
+        assistant_audio_level: Callable[[], float] | None = None,
         echo_canceller: EchoCanceller | None = None,
         face_enrollment_handler: Callable[[TrackSnapshot], str | None] | None = None,
         face_enrollment_observations: int = 4,
@@ -141,6 +145,8 @@ class AudioVisualSessionRunner:
         self.on_turn = on_turn
         self.on_user_speech_start = on_user_speech_start
         self.assistant_speaking = assistant_speaking or (lambda: False)
+        self.assistant_visual_active = assistant_visual_active or self.assistant_speaking
+        self.assistant_audio_level = assistant_audio_level or (lambda: 0.0)
         self.echo_canceller = echo_canceller
         self.face_enrollment_handler = face_enrollment_handler
         self.face_enrollment_observations = face_enrollment_observations
@@ -180,6 +186,7 @@ class AudioVisualSessionRunner:
             else None
         )
         self._latest_streaming_utterance = 0
+        self.view = KinveilSessionView(pixel_scale=2 if sys.platform == "darwin" else 1)
 
     def run(self) -> None:
         try:
@@ -202,6 +209,7 @@ class AudioVisualSessionRunner:
         prompted_tracks: set[str] = set()
         status_message = ""
         status_until = float("-inf")
+        first_display = True
         try:
             while True:
                 ok, frame = camera.read()
@@ -318,16 +326,25 @@ class AudioVisualSessionRunner:
                     )
                     active_until = now + 4.0
                 self._report_turns(self.turns.poll(now))
-                self._draw(
+                display = self.view.render(
                     cv2,
                     frame,
                     faces,
                     active if now < active_until else (),
-                    pending_enrollment,
-                    status_message if now < status_until else "",
-                    self.show_transcript_overlay,
+                    pending_enrollment=pending_enrollment,
+                    status_message=status_message if now < status_until else "",
+                    show_transcripts=self.show_transcript_overlay,
+                    assistant_speaking=self.assistant_visual_active(),
+                    assistant_audio_level=self.assistant_audio_level(),
+                    now=now,
                 )
-                cv2.imshow(self.window_title, frame)
+                if first_display and self.view.pixel_scale > 1:
+                    cv2.namedWindow(self.window_title, cv2.WINDOW_NORMAL)
+                cv2.imshow(self.window_title, display)
+                if first_display and self.view.pixel_scale > 1:
+                    # Cocoa sizes the first image automatically, even in a normal window.
+                    cv2.resizeWindow(self.window_title, *self.view.window_size)
+                first_display = False
                 key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), 27):
                     break
@@ -757,60 +774,3 @@ class AudioVisualSessionRunner:
             return False
         del self._voice_face_agreement[key]
         return True
-
-    @staticmethod
-    def _draw(
-        cv2: object,
-        frame: np.ndarray,
-        faces: tuple[TrackSnapshot, ...],
-        active: tuple[tuple[ActiveSpeakerResult, Transcript | None], ...],
-        pending_enrollment: TrackSnapshot | None = None,
-        status_message: str = "",
-        show_transcripts: bool = True,
-    ) -> None:
-        for face in faces:
-            is_speaking = any(result.face_track_id == face.track_id for result, _ in active)
-            color = (70, 220, 90) if is_speaking else (70, 170, 255)
-            box = face.box
-            cv2.rectangle(frame, (box.left, box.top), (box.right, box.bottom), color, 2)
-            cv2.putText(
-                frame,
-                face.label,
-                (box.left, max(20, box.top - 8)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                color,
-                2,
-            )
-        label = (
-            " | ".join(
-                f"{result.label}: {transcript.text}"
-                if show_transcripts and transcript and transcript.text
-                else result.label
-                for result, transcript in active
-            )
-            or "Listening..."
-        )
-        reason = "; ".join(result.reason for result, _ in active) or "Q/Esc: quit"
-        cv2.putText(frame, label, (16, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
-        cv2.putText(frame, reason, (16, 55), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-        if pending_enrollment is not None:
-            cv2.putText(
-                frame,
-                f"Recognize {pending_enrollment.label} on future visits? Y / N",
-                (16, 82),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                (80, 230, 255),
-                2,
-            )
-        if status_message:
-            cv2.putText(
-                frame,
-                status_message,
-                (16, 108),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.5,
-                (90, 220, 255),
-                2,
-            )

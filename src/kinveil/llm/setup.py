@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import getpass
+import multiprocessing
 import queue
+import sys
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
+from multiprocessing.connection import Connection
+from pathlib import Path
 
 from .config import (
     ChatConfigStore,
@@ -39,6 +44,10 @@ class ChatSetupUIUnavailableError(RuntimeError):
     pass
 
 
+class ChatSetupCancelledError(RuntimeError):
+    pass
+
+
 def ensure_chat_setup(
     configs: ChatConfigStore,
     secrets: SecretStore,
@@ -46,23 +55,108 @@ def ensure_chat_setup(
     show_dialog: bool,
     force_dialog: bool = False,
 ) -> ChatSetupResult | None:
+    prompt = _setup_dialog_or_terminal if show_dialog else None
+    return _ensure_chat_setup(configs, secrets, prompt, force_dialog)
+
+
+def _ensure_chat_setup(
+    configs: ChatConfigStore,
+    secrets: SecretStore,
+    prompt: Callable[[ChatModelConfig | None], tuple[ChatModelConfig, str] | None] | None,
+    force_dialog: bool = False,
+) -> ChatSetupResult | None:
     active = configs.active()
     if active is not None and not force_dialog:
         key = secrets.get(active.id)
         if key:
             return ChatSetupResult(active, key)
-    if not show_dialog:
+    if prompt is None:
         return None
-    try:
-        entered = _show_setup_dialog(active)
-    except ChatSetupUIUnavailableError:
-        entered = _prompt_setup(active)
+    entered = prompt(active)
     if entered is None:
         return None
     config, key = entered
     secrets.set(config.id, key)
     configs.save(config)
     return ChatSetupResult(config, key)
+
+
+def prepare_session_chat(configs: ChatConfigStore) -> ChatSetupResult:
+    """Unlock the chat model before the live session opens its camera window."""
+    if sys.platform == "darwin":
+        try:
+            return _run_session_dialog(configs.database)
+        except ChatSetupUIUnavailableError:
+            return _prepare_session_chat(configs, _prompt_master_password, _prompt_setup)
+    return _prepare_session_chat(configs, _unlock_with_dialog, _setup_dialog_or_terminal)
+
+
+def _unlock_with_dialog(secrets: EncryptedSQLiteSecretStore) -> bool:
+    return unlock_chat_secrets(secrets, show_dialog=True)
+
+
+def _setup_dialog_or_terminal(
+    active: ChatModelConfig | None,
+) -> tuple[ChatModelConfig, str] | None:
+    try:
+        return _show_setup_dialog(active)
+    except ChatSetupUIUnavailableError:
+        return _prompt_setup(active)
+
+
+def _prepare_session_chat(
+    configs: ChatConfigStore,
+    unlock: Callable[[EncryptedSQLiteSecretStore], bool],
+    prompt: Callable[[ChatModelConfig | None], tuple[ChatModelConfig, str] | None],
+) -> ChatSetupResult:
+    secrets = EncryptedSQLiteSecretStore(configs.database)
+    try:
+        if not unlock(secrets):
+            raise ChatSetupCancelledError("chat secrets remain locked")
+        configured = _ensure_chat_setup(configs, secrets, prompt)
+    finally:
+        secrets.lock()
+    if configured is None:
+        raise ChatSetupCancelledError("a chat model is required to start Kinveil")
+    return configured
+
+
+def _run_session_dialog(database: Path) -> ChatSetupResult:
+    # Tk keeps process-wide Apple event handlers after its root is destroyed.
+    # A spawned interpreter keeps those handlers out of OpenCV's Cocoa loop.
+    context = multiprocessing.get_context("spawn")
+    receive, send = context.Pipe(duplex=False)
+    process = context.Process(target=_session_dialog_worker, args=(database, send))
+    with receive, send:
+        process.start()
+        send.close()
+        try:
+            result = receive.recv()
+        except EOFError as exc:
+            raise ChatSetupUIUnavailableError("Kinveil's graphical setup exited early") from exc
+        except KeyboardInterrupt:
+            if process.is_alive():
+                process.terminate()
+            raise
+        finally:
+            process.join()
+            process.close()
+    if isinstance(result, (ChatSetupUIUnavailableError, ChatSetupCancelledError)):
+        raise result
+    return result
+
+
+def _session_dialog_worker(database: Path, send: Connection) -> None:
+    # The unlocked API key only crosses a private pipe, never argv or stdout.
+    with send:
+        try:
+            result = _prepare_session_chat(
+                ChatConfigStore(database), _show_master_password_dialog, _show_setup_dialog
+            )
+        except (ChatSetupUIUnavailableError, ChatSetupCancelledError) as exc:
+            send.send(exc)
+        else:
+            send.send(result)
 
 
 def _show_setup_dialog(
@@ -301,16 +395,22 @@ def _show_master_password_dialog(secrets: EncryptedSQLiteSecretStore) -> bool:
 def _prompt_master_password(secrets: EncryptedSQLiteSecretStore) -> bool:
     creating = not secrets.initialized
     for _attempt in range(3):
-        entered = getpass.getpass(
-            "Create Kinveil master password: " if creating else "Kinveil master password: "
-        )
+        try:
+            entered = getpass.getpass(
+                "Create Kinveil master password: " if creating else "Kinveil master password: "
+            )
+        except EOFError:
+            return False
         if not entered:
             return False
         if creating:
             if len(entered) < 8:
                 print("Master password must contain at least 8 characters.")
                 continue
-            confirmation = getpass.getpass("Confirm master password: ")
+            try:
+                confirmation = getpass.getpass("Confirm master password: ")
+            except EOFError:
+                return False
             if entered != confirmation:
                 print("Master passwords do not match.")
                 continue

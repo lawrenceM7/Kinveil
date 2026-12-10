@@ -9,6 +9,7 @@ from kinveil.llm import (
     ChatConfigStore,
     ChatMessage,
     ChatModelConfig,
+    ChatSetupCancelledError,
     EncryptedSQLiteSecretStore,
     InvalidMasterPasswordError,
     LLMRequest,
@@ -16,7 +17,9 @@ from kinveil.llm import (
     OpenAICompatibleLanguageModel,
     SecretStoreLockedError,
     ensure_chat_setup,
+    prepare_session_chat,
 )
+from kinveil.llm import setup
 
 
 def _config(**changes) -> ChatModelConfig:
@@ -111,6 +114,43 @@ def test_missing_key_is_treated_as_incomplete_setup(tmp_path) -> None:
     configs.save(_config())
 
     assert ensure_chat_setup(configs, MemorySecretStore(), show_dialog=False) is None
+
+
+def test_macos_session_setup_handles_unavailable_gui_without_loading_tk(
+    tmp_path, monkeypatch
+) -> None:
+    configs = ChatConfigStore(tmp_path / "chat.sqlite3")
+    secrets = EncryptedSQLiteSecretStore(configs.database)
+    secrets.unlock("fixture password", create_if_missing=True)
+    configs.save(_config())
+    secrets.set("primary", "fixture key")
+    secrets.lock()
+    monkeypatch.setattr(setup.sys, "platform", "darwin")
+
+    def unavailable(database):
+        assert database == configs.database
+        raise setup.ChatSetupUIUnavailableError("no graphical display")
+
+    def unlock_from_terminal(store):
+        store.unlock("fixture password")
+        return True
+
+    def in_process_dialog(*_args):
+        pytest.fail("the camera process must not open a Tk dialog on macOS")
+
+    monkeypatch.setattr(setup, "_run_session_dialog", unavailable)
+    monkeypatch.setattr(setup, "_prompt_master_password", unlock_from_terminal)
+    monkeypatch.setattr(setup, "_show_master_password_dialog", in_process_dialog)
+    monkeypatch.setattr(setup, "_show_setup_dialog", in_process_dialog)
+
+    assert prepare_session_chat(configs).api_key == "fixture key"
+
+    def cancelled(_database):
+        raise ChatSetupCancelledError("chat secrets remain locked")
+
+    monkeypatch.setattr(setup, "_run_session_dialog", cancelled)
+    with pytest.raises(ChatSetupCancelledError, match="chat secrets remain locked"):
+        prepare_session_chat(configs)
 
 
 def test_openai_compatible_client_builds_request(monkeypatch) -> None:

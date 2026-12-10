@@ -13,6 +13,7 @@ from kinveil.audio import (
     SherpaOnnxWhisperTranscriber,
     SoundDeviceAudioPlayer,
     SpeechOutputManager,
+    SpeechOutputState,
     Transcript,
     install_kokoro_model,
     install_webrtc_aec3,
@@ -43,13 +44,16 @@ from kinveil.llm import (
     ChatConfigStore,
     ChatMessage,
     ChatSession,
+    ChatSetupCancelledError,
     EncryptedSQLiteSecretStore,
     LLMRequest,
     OpenAICompatibleLanguageModel,
     ensure_chat_setup,
+    prepare_session_chat,
     unlock_chat_secrets,
 )
 from kinveil.tools import IdentityToolService
+from kinveil.ui import AssistantAudioMeter
 from kinveil.vision.face import (
     CameraPresenceRunner,
     FaceEnrollment,
@@ -339,16 +343,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in {"start", "session"}:
         configured = None
         if args.command == "start":
-            secrets = EncryptedSQLiteSecretStore(settings.chat_database)
-            if not unlock_chat_secrets(secrets, show_dialog=True):
-                raise SystemExit("chat secrets remain locked")
-            configured = ensure_chat_setup(
-                container.chat_configs,
-                secrets,
-                show_dialog=True,
-            )
-            if configured is None:
-                raise SystemExit("a chat model is required to start Kinveil")
+            try:
+                configured = prepare_session_chat(container.chat_configs)
+            except ChatSetupCancelledError as exc:
+                raise SystemExit(str(exc)) from None
         sensing_allowed = args.allow_local_sensing or _confirm(
             "Allow Kinveil to use the camera and microphone for local face, voice, "
             "and lip-motion analysis; keep the 10 most recent unknown face embeddings; "
@@ -424,6 +422,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         speech_output = None
         echo_canceller = None
+        assistant_audio_meter = AssistantAudioMeter()
         if configured is not None and not args.no_tts:
             tts_model_directory = args.tts_model_dir or settings.tts_model_dir
             if not tts_model_directory.is_dir():
@@ -444,6 +443,12 @@ def main(argv: list[str] | None = None) -> int:
                     )
             elif not args.no_aec:
                 print("[AEC3] not installed; using playback echo gate")
+
+            def handle_render_audio(samples, sample_rate: int) -> None:
+                assistant_audio_meter.observe(samples, sample_rate)
+                if echo_canceller is not None:
+                    echo_canceller.feed_render(samples, sample_rate)
+
             speech_output = SpeechOutputManager(
                 SherpaOnnxKokoroTTS(
                     tts_model_directory,
@@ -452,11 +457,7 @@ def main(argv: list[str] | None = None) -> int:
                 ),
                 SoundDeviceAudioPlayer(
                     device=output_device,
-                    on_render_audio=(
-                        echo_canceller.feed_render
-                        if echo_canceller is not None
-                        else None
-                    ),
+                    on_render_audio=handle_render_audio,
                 ),
                 on_error=lambda exc: print(f"[tts error] {exc}"),
             )
@@ -541,6 +542,12 @@ def main(argv: list[str] | None = None) -> int:
                     if speech_output is not None
                     else None
                 ),
+                assistant_visual_active=(
+                    (lambda: speech_output.state is SpeechOutputState.PLAYING)
+                    if speech_output is not None
+                    else None
+                ),
+                assistant_audio_level=assistant_audio_meter.level,
                 echo_canceller=echo_canceller,
                 auto_voice_enrollment=True,
                 show_transcript_overlay=not debug,

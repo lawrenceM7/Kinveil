@@ -18,7 +18,13 @@ from .config import (
     SecretStoreLockedError,
 )
 from .openai_compatible import ChatConnectionError, OpenAICompatibleLanguageModel
-from .setup import ChatSetupResult, ensure_chat_setup, unlock_chat_secrets
+from .setup import (
+    ChatSetupCancelledError,
+    ChatSetupResult,
+    ensure_chat_setup,
+    prepare_session_chat,
+    unlock_chat_secrets,
+)
 
 __all__ = [
     "BoundedContextBuilder",
@@ -28,6 +34,7 @@ __all__ = [
     "ChatConfigStore",
     "ChatConnectionError",
     "ChatModelConfig",
+    "ChatSetupCancelledError",
     "ChatSetupResult",
     "ChatSession",
     "ConservativeTokenCounter",
@@ -45,5 +52,6 @@ __all__ = [
     "SecretStoreLockedError",
     "TokenCounter",
     "ensure_chat_setup",
+    "prepare_session_chat",
     "unlock_chat_secrets",
 ]

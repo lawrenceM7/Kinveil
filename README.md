@@ -199,6 +199,15 @@ kinveil start
 microphone together and runs face presence, voice identity, lip synchronization,
 acoustic overlap detection, rolling transcription, final-turn confirmation, and
 chat in one session.
+
+The main window uses two equal square panels: the left panel keeps the live
+camera and face labels visible, while the right panel shows a dense amber
+voxel cube that rotates slowly around its vertical axis. Dark faces and luminous
+bevels keep the individual cubes distinct. Small groups rise and fade gently while idle, then
+swell and brighten more strongly in response to TTS audio. On macOS the window
+draws at twice the pixel density for Retina displays. See the
+[cube design reference](assets/concepts/kinveil-dense-cube.png).
+
 The first launch opens a local setup window if no chat model is configured. The
 model URL and parameters are saved under Kinveil's user-data directory in
 `chat.sqlite3`. The API key is encrypted there with AES-256-GCM using a key
