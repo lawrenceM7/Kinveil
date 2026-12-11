@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import Enum
 from threading import Lock
@@ -7,6 +8,11 @@ from threading import Lock
 from kinveil.audio.stt import Transcript
 
 from .active_speaker import ActiveSpeakerResult
+
+_ENGLISH_CONTINUATION = re.compile(
+    r"\b(?:and|or|but|because|although|if|unless|gonna|wanna|going to|want to|trying to|"
+    r"need to|would like to|(?:my|your|his|her|our|their) spoken)$"
+)
 
 
 class TurnState(str, Enum):
@@ -48,8 +54,8 @@ class UserTurnStateMachine:
         self,
         *,
         normal_pause_seconds: float = 0.65,
-        incomplete_pause_seconds: float = 1.0,
-        maximum_join_gap_seconds: float = 1.1,
+        incomplete_pause_seconds: float = 1.35,
+        maximum_join_gap_seconds: float = 1.35,
     ) -> None:
         if not 0 < normal_pause_seconds <= incomplete_pause_seconds:
             raise ValueError("turn pause durations must be positive and ordered")
@@ -92,18 +98,17 @@ class UserTurnStateMachine:
             )
         return tuple(ready)
 
-    def poll(self, now: float) -> tuple[UserTurn, ...]:
+    def poll(
+        self, now: float, *, pending_segment_started_at: float | None = None
+    ) -> tuple[UserTurn, ...]:
         with self._lock:
             if not self._segments or self._speech_active:
                 return ()
-            text = _join_text(tuple(item.transcript.text for item in self._segments))
-            pause = (
-                self.incomplete_pause_seconds
-                if _looks_incomplete(text)
-                else self.normal_pause_seconds
-            )
-            if now - self._segments[-1].ended_at < pause:
-                self.state = TurnState.WAITING_CONTINUATION
+            pause = self._pause_seconds()
+            if now - self._segments[-1].ended_at < pause or (
+                pending_segment_started_at is not None
+                and self._within_join_gap(pending_segment_started_at, pause)
+            ):
                 return ()
             return (self._finalize_locked(),)
 
@@ -113,8 +118,7 @@ class UserTurnStateMachine:
 
     def _can_join(self, incoming: _AttributedSegment) -> bool:
         previous = self._segments[-1]
-        gap = incoming.started_at - previous.ended_at
-        if gap > self.maximum_join_gap_seconds:
+        if not self._within_join_gap(incoming.started_at, self._pause_seconds()):
             return False
         previous_id = (
             previous.result.subject_ref or previous.result.person_id
@@ -127,6 +131,14 @@ class UserTurnStateMachine:
             else None
         )
         return previous_id is None or incoming_id is None or previous_id == incoming_id
+
+    def _pause_seconds(self) -> float:
+        text = _join_text(tuple(segment.transcript.text for segment in self._segments))
+        return self.incomplete_pause_seconds if _looks_incomplete(text) else self.normal_pause_seconds
+
+    def _within_join_gap(self, started_at: float, pause: float) -> bool:
+        join_gap = min(self.maximum_join_gap_seconds, pause)
+        return started_at - self._segments[-1].ended_at <= join_gap
 
     def _finalize_locked(self) -> UserTurn:
         self.state = TurnState.FINALIZING
@@ -243,8 +255,14 @@ class MultiSpeakerTurnStateMachine:
             ended_at=ended_at,
         )
 
-    def poll(self, now: float) -> tuple[UserTurn, ...]:
-        ready = [turn for machine in self._machines.values() for turn in machine.poll(now)]
+    def poll(
+        self, now: float, *, pending_segment_started_at: float | None = None
+    ) -> tuple[UserTurn, ...]:
+        ready = [
+            turn
+            for machine in self._machines.values()
+            for turn in machine.poll(now, pending_segment_started_at=pending_segment_started_at)
+        ]
         return tuple(sorted(ready, key=lambda turn: (turn.started_at, turn.subject_ref or "")))
 
     def flush(self) -> tuple[UserTurn, ...]:
@@ -256,6 +274,12 @@ def _looks_incomplete(text: str) -> bool:
     normalized = text.strip().rstrip("，,、 ")
     if not normalized:
         return True
+    if normalized.endswith(("...", "…", "—")):
+        return True
+    if normalized[-1] not in "!?！？":
+        english_tail = normalized.casefold().rstrip(". \"'”’)")
+        if _ENGLISH_CONTINUATION.search(english_tail):
+            return True
     continuations = (
         "然后",
         "但是",
@@ -292,6 +316,8 @@ def _join_text(parts: tuple[str, ...]) -> str:
         current = current[overlap:].lstrip()
         if not current:
             continue
+        if combined.endswith((".", "…", "—")) and _looks_incomplete(combined):
+            combined = combined.rstrip(".…— ")
         separator = (
             " "
             if combined and combined[-1].isascii() and current[0].isascii()

@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from concurrent.futures import Future, ThreadPoolExecutor
-from threading import Lock
+from threading import Lock, RLock
 from typing import TYPE_CHECKING, Callable, Sequence
 
 from .base import ChatMessage, LanguageModel
@@ -186,7 +186,7 @@ class BackgroundChatRunner:
         self.on_response = on_response
         self.on_delta = on_delta
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kinveil-chat")
-        self._lock = Lock()
+        self._lock = RLock()
         self._generation = 0
         self._closed = False
         self._futures: set[Future[str]] = set()
@@ -199,11 +199,10 @@ class BackgroundChatRunner:
 
             def forward_delta(delta: str) -> None:
                 with self._lock:
-                    current = not self._closed and generation == self._generation
-                if not current:
-                    raise _ChatInterrupted
-                if self.on_delta is not None:
-                    self.on_delta(turn, delta)
+                    if self._closed or generation != self._generation:
+                        raise _ChatInterrupted
+                    if self.on_delta is not None:
+                        self.on_delta(turn, delta)
 
             future = self._executor.submit(
                 self.session.respond,
@@ -215,15 +214,13 @@ class BackgroundChatRunner:
         def completed(result: Future[str]) -> None:
             with self._lock:
                 self._futures.discard(result)
-                current = not self._closed and generation == self._generation
-            if not current or result.cancelled():
-                return
-            try:
-                text = result.result()
-            except Exception as exc:
-                self.on_response(turn, f"[chat error] {exc}")
-                return
-            self.on_response(turn, text)
+                if self._closed or generation != self._generation or result.cancelled():
+                    return
+                try:
+                    text = result.result()
+                except Exception as exc:
+                    text = f"[chat error] {exc}"
+                self.on_response(turn, text)
 
         future.add_done_callback(completed)
         return future
@@ -231,8 +228,9 @@ class BackgroundChatRunner:
     def interrupt(self) -> None:
         with self._lock:
             self._generation += 1
-            for future in tuple(self._futures):
-                future.cancel()
+            pending = tuple(self._futures)
+        for future in pending:
+            future.cancel()
 
     def close(self, *, wait: bool = True) -> None:
         with self._lock:
@@ -240,8 +238,9 @@ class BackgroundChatRunner:
                 return
             self._closed = True
             self._generation += 1
-            for future in tuple(self._futures):
-                future.cancel()
+            pending = tuple(self._futures)
+        for future in pending:
+            future.cancel()
         self._executor.shutdown(wait=wait, cancel_futures=not wait)
 
     def __enter__(self) -> BackgroundChatRunner:

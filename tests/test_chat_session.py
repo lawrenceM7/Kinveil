@@ -182,11 +182,14 @@ def test_interrupted_background_reply_is_not_delivered() -> None:
     runner.submit(_turn())
     assert started.wait(1.0)
 
+    queued = runner.submit(_turn(text="This request is still queued."))
     runner.interrupt()
+    assert queued.cancelled()
     release.set()
     runner.close(wait=True)
 
     assert delivered == []
+    assert len(model.requests) == 1
 
 
 def test_chat_session_executes_tool_and_returns_result_to_model() -> None:

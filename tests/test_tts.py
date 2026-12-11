@@ -440,25 +440,57 @@ def test_streaming_speech_plays_complete_sentence_before_response_finishes():
     output.close()
 
 
-def test_speech_output_interrupt_stops_active_playback():
+def test_serial_chat_replies_play_in_order_even_when_the_second_arrives_early():
+    started = threading.Event()
+    release = threading.Event()
+
+    class SlowFirstReply(_RecordingPlayer):
+        def play(self, speech, stop):
+            if speech.audio.decode() == "First reply.":
+                started.set()
+                assert release.wait(2.0)
+            return super().play(speech, stop)
+
+    player = SlowFirstReply()
+    with SpeechOutputManager(_RecordingTTS(), player) as output:
+        stream = output.open_stream(replace=False)
+        stream.feed("First reply. ")
+        stream.close()
+        try:
+            assert started.wait(1.0)
+            cli._handle_chat_response(SimpleNamespace(label="Alice"), "Second reply.", output)
+        finally:
+            release.set()
+        output.wait_until_idle()
+
+    assert player.items == ["First reply.", "Second reply."]
+
+
+def test_speech_output_interrupt_stops_active_and_queued_playback():
     started = threading.Event()
     stopped = threading.Event()
 
-    class BlockingPlayer:
+    class BlockingPlayer(_RecordingPlayer):
         def play(self, speech, stop):
-            del speech
+            if speech.audio.decode() != "这是一段回复。":
+                return super().play(speech, stop)
             started.set()
             assert stop.wait(1.0)
             stopped.set()
             return False
 
-    output = SpeechOutputManager(_RecordingTTS(), BlockingPlayer())
-    output.speak("这是一段回复。")
-    assert started.wait(1.0)
+    player = BlockingPlayer()
+    with SpeechOutputManager(_RecordingTTS(), player) as output:
+        output.speak("这是一段回复。", replace=False)
+        assert started.wait(1.0)
+        output.speak("排队中的回复。", replace=False)
 
-    assert output.interrupt()
-    assert stopped.wait(1.0)
-    output.close()
+        assert output.interrupt()
+        assert stopped.wait(1.0)
+        output.speak("新的话轮。", replace=False)
+        output.wait_until_idle()
+
+    assert player.items == ["新的话轮。"]
 
 
 def test_new_reply_supersedes_one_still_being_synthesized():
@@ -478,6 +510,7 @@ def test_new_reply_supersedes_one_still_being_synthesized():
     output = SpeechOutputManager(tts, player)
     output.speak("旧回复。")
     assert synthesis_started.wait(1.0)
+    assert not output.echo_suppression_active
     output.speak("新回复。")
     release.set()
     _wait_for(lambda: player.items == ["新回复。"])

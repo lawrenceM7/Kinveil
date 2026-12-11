@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import queue
+import re
 import sys
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import monotonic
 
 import numpy as np
@@ -33,6 +34,11 @@ from .streaming import (
 )
 from .turns import MultiSpeakerTurnStateMachine, UserTurn
 
+_NON_SPEECH_MARKERS = re.compile(
+    r"\[\s*(?:blank[ _-]+audio|inaudible|unintelligible|no[ _-]+speech|silence|noise|music)\s*\]",
+    re.IGNORECASE,
+)
+
 
 @dataclass(frozen=True)
 class _VoiceObservation:
@@ -47,6 +53,7 @@ class _VoiceEvent:
     ended_at: float
     overlap: OverlapDetection
     utterance_id: int = 0
+    playback_overlap: bool = False
 
     @property
     def voice(self) -> SpeakerTrackSnapshot | None:
@@ -59,30 +66,28 @@ class _QueuedSpeechSegment:
     started_at: float
     ended_at: float
     utterance_id: int = 0
+    playback_overlap: bool = False
 
 
 class _PlaybackEchoGate:
     """Drop VAD segments caused by playback unless visible user speech interrupts it."""
 
     def __init__(self) -> None:
-        self._suppress_current_segment = False
+        self.playback_overlap = False
 
     def observe(
         self,
         *,
         speech_detected: bool,
         assistant_speaking: bool,
-        user_confirmed: bool,
     ) -> None:
-        if speech_detected and assistant_speaking:
-            self._suppress_current_segment = True
-        if user_confirmed:
-            self._suppress_current_segment = False
+        self.playback_overlap |= speech_detected and assistant_speaking
 
-    def should_forward_segment(self) -> bool:
-        forward = not self._suppress_current_segment
-        self._suppress_current_segment = False
-        return forward
+    def allows_audio(self, *, user_confirmed: bool) -> bool:
+        return not self.playback_overlap or user_confirmed
+
+    def reset(self) -> None:
+        self.playback_overlap = False
 
 
 def _is_attributed_user_segment(
@@ -161,9 +166,10 @@ class AudioVisualSessionRunner:
         self._segments: queue.Queue[_QueuedSpeechSegment] = queue.Queue(maxsize=4)
         self._streaming_windows: queue.Queue[RollingSpeechWindow] = queue.Queue(maxsize=1)
         self._stop = threading.Event()
-        self._microphone_speech_active = threading.Event()
-        self._confirmed_user_speech = threading.Event()
-        self._interruption_reported = False
+        self._audio_activity_lock = threading.Lock()
+        self._pending_segment_starts: set[float] = set()
+        self._active_speech_started_at: float | None = None
+        self._confirmed_user_speech = False
         self._voice_face_agreement: dict[tuple[str, str], int] = {}
         self.turns = MultiSpeakerTurnStateMachine()
         rolling_supported = bool(
@@ -231,25 +237,7 @@ class AudioVisualSessionRunner:
                         if pending_enrollment is not None:
                             prompted_tracks.add(pending_enrollment.track_id)
                 self.motion.observe(frame, faces, observed_at=now)
-                microphone_speech = self._microphone_speech_active.is_set()
-                playback_guarded = self.assistant_speaking()
-                visible_user_speech = self.motion.has_recent_visible_activity(
-                    now,
-                    window_seconds=0.65 if playback_guarded else 0.45,
-                    threshold=0.022 if playback_guarded else 0.012,
-                    minimum_observations=4 if playback_guarded else 2,
-                )
-                if (
-                    microphone_speech
-                    and not self._interruption_reported
-                    and visible_user_speech
-                ):
-                    self._confirmed_user_speech.set()
-                    if self.on_user_speech_start is not None:
-                        self.on_user_speech_start()
-                    self._interruption_reported = True
-                elif not microphone_speech:
-                    self._interruption_reported = False
+                self._confirm_visible_user_speech(now)
                 event = self._latest_event()
                 if isinstance(event, Exception):
                     raise event
@@ -275,7 +263,7 @@ class AudioVisualSessionRunner:
                                         observation.voice,
                                         segment_started_at=event.started_at,
                                         segment_ended_at=event.ended_at,
-                                        allow_audio_only=True,
+                                        allow_audio_only=not event.playback_overlap,
                                     ),
                                     observation.transcript,
                                 )
@@ -302,7 +290,7 @@ class AudioVisualSessionRunner:
                             observation.voice,
                             segment_started_at=event.started_at,
                             segment_ended_at=event.ended_at,
-                            allow_audio_only=True,
+                            allow_audio_only=not event.playback_overlap,
                         )
                         active = (
                             (
@@ -310,7 +298,9 @@ class AudioVisualSessionRunner:
                                 observation.transcript,
                             ),
                         )
-                        if self._maybe_persist_voice(result, observation.voice):
+                        if not event.playback_overlap and self._maybe_persist_voice(
+                            result, observation.voice
+                        ):
                             status_message = f"Saved voice identity for {result.label}"
                             print(status_message)
                             status_until = monotonic() + 4.0
@@ -325,7 +315,12 @@ class AudioVisualSessionRunner:
                         self._ingest_turn_segments(active, event.started_at, event.ended_at)
                     )
                     active_until = now + 4.0
-                self._report_turns(self.turns.poll(now))
+                consumed_segment_start = (
+                    event.started_at if isinstance(event, _VoiceEvent) else None
+                )
+                self._report_turns(
+                    self._poll_turns(now, consumed_segment_started_at=consumed_segment_start)
+                )
                 display = self.view.render(
                     cv2,
                     frame,
@@ -452,6 +447,17 @@ class AudioVisualSessionRunner:
         for turn in turns:
             self.on_turn(turn)
 
+    def _poll_turns(
+        self, now: float, *, consumed_segment_started_at: float | None = None
+    ) -> tuple[UserTurn, ...]:
+        with self._audio_activity_lock:
+            if consumed_segment_started_at is not None:
+                self._pending_segment_starts.discard(consumed_segment_started_at)
+            self.turns.observe_speech(self._active_speech_started_at is not None)
+            return self.turns.poll(
+                now, pending_segment_started_at=min(self._pending_segment_starts, default=None)
+            )
+
     def _next_enrollment_candidate(
         self,
         faces: tuple[TrackSnapshot, ...],
@@ -470,10 +476,31 @@ class AudioVisualSessionRunner:
             None,
         )
 
+    def _confirm_visible_user_speech(self, now: float) -> None:
+        with self._audio_activity_lock:
+            started_at = self._active_speech_started_at
+            if started_at is None or self._confirmed_user_speech:
+                return
+        playback_guarded = self.assistant_speaking()
+        if not self.motion.has_recent_visible_activity(
+            now,
+            window_seconds=min(0.65, now - started_at) if playback_guarded else 0.45,
+            threshold=0.022 if playback_guarded else 0.012,
+            minimum_observations=4 if playback_guarded else 2,
+        ):
+            return
+        with self._audio_activity_lock:
+            if self._active_speech_started_at != started_at:
+                return
+            self._confirmed_user_speech = True
+        if self.on_user_speech_start is not None:
+            self.on_user_speech_start()
+
     def _audio_loop(self) -> None:
         try:
             sounddevice = _import_sounddevice()
-            block_size = int(self.segmenter.sample_rate * 0.1)
+            block_seconds = 0.1
+            block_size = int(self.segmenter.sample_rate * block_seconds)
             with sounddevice.InputStream(
                 channels=1,
                 dtype="float32",
@@ -495,26 +522,20 @@ class AudioVisualSessionRunner:
                     speech_detected = bool(
                         getattr(self.segmenter, "speech_detected", False)
                     )
-                    if speech_detected:
-                        self._microphone_speech_active.set()
-                    else:
-                        self._microphone_speech_active.clear()
-                    self.turns.observe_speech(speech_detected)
                     assistant_speaking = self.assistant_speaking()
-                    user_confirmed = self._confirmed_user_speech.is_set()
+                    with self._audio_activity_lock:
+                        if speech_detected and self._active_speech_started_at is None:
+                            self._active_speech_started_at = monotonic() - block_seconds
+                        user_confirmed = self._confirmed_user_speech
                     echo_gate.observe(
-                        speech_detected=speech_detected,
+                        speech_detected=speech_detected or bool(segments),
                         assistant_speaking=assistant_speaking,
-                        user_confirmed=user_confirmed,
                     )
+                    forward = echo_gate.allows_audio(user_confirmed=user_confirmed)
                     if self._rolling_speech is not None:
-                        preview_allowed = (
-                            self.echo_canceller is not None
-                            or not assistant_speaking
-                            or user_confirmed
-                        )
+                        preview_allowed = forward and (not assistant_speaking or user_confirmed)
                         window = self._rolling_speech.accept(
-                            waveform,
+                            waveform if preview_allowed else np.zeros_like(waveform),
                             speech_detected=speech_detected and preview_allowed,
                             ended_at=(
                                 stream_started_at
@@ -523,31 +544,58 @@ class AudioVisualSessionRunner:
                         )
                         if window is not None:
                             self._queue_streaming_window(window)
-                    forward_segments = bool(segments) and (
-                        self.echo_canceller is not None
-                        or echo_gate.should_forward_segment()
-                    )
-                    for segment in segments:
-                        if forward_segments:
-                            self._queue_segment(segment, stream_started_at)
-                    if segments:
-                        self._confirmed_user_speech.clear()
+                    if forward:
+                        for segment in segments:
+                            self._queue_segment(
+                                segment,
+                                stream_started_at,
+                                playback_overlap=echo_gate.playback_overlap,
+                            )
+                    # Register completed audio before marking the microphone idle. The
+                    # UI thread releases it only after it has applied the ASR result.
+                    if segments or not speech_detected:
+                        echo_gate.reset()
+                    with self._audio_activity_lock:
+                        if not speech_detected:
+                            self._active_speech_started_at = None
+                            self._confirmed_user_speech = False
+                        elif segments:
+                            self._active_speech_started_at = monotonic() - block_seconds
+                            self._confirmed_user_speech = False
         except Exception as exc:
             self._events.put(exc)
 
-    def _queue_segment(self, segment: SpeechSegment, stream_started_at: float) -> None:
+    def _queue_segment(
+        self, segment: SpeechSegment, stream_started_at: float, *, playback_overlap: bool = False
+    ) -> None:
         waveform = np.asarray(segment.samples, dtype=np.float32).reshape(-1).copy()
+        start = (
+            segment.speech_start_sample
+            if segment.speech_start_sample is not None else segment.start_sample
+        )
+        end = (
+            segment.speech_end_sample
+            if segment.speech_end_sample is not None else segment.end_sample
+        )
         queued = _QueuedSpeechSegment(
             waveform,
-            stream_started_at + segment.start_sample / self.segmenter.sample_rate,
-            stream_started_at + segment.end_sample / self.segmenter.sample_rate,
+            stream_started_at + start / self.segmenter.sample_rate,
+            stream_started_at + end / self.segmenter.sample_rate,
             self._rolling_speech.utterance_id if self._rolling_speech is not None else 0,
+            playback_overlap,
         )
-        try:
-            self._segments.put_nowait(queued)
-        except queue.Full:
-            self._segments.get_nowait()
-            self._segments.put_nowait(queued)
+        with self._audio_activity_lock:
+            try:
+                self._segments.put_nowait(queued)
+            except queue.Full:
+                try:
+                    dropped = self._segments.get_nowait()
+                except queue.Empty:
+                    pass
+                else:
+                    self._pending_segment_starts.discard(dropped.started_at)
+                self._segments.put_nowait(queued)
+            self._pending_segment_starts.add(queued.started_at)
 
     def _queue_streaming_window(self, window: RollingSpeechWindow) -> None:
         try:
@@ -583,6 +631,7 @@ class AudioVisualSessionRunner:
                             started_at=segment.started_at,
                             ended_at=segment.ended_at,
                             utterance_id=segment.utterance_id,
+                            playback_overlap=segment.playback_overlap,
                         )
                     )
         except Exception as exc:
@@ -603,6 +652,7 @@ class AudioVisualSessionRunner:
         started_at: float | None = None,
         ended_at: float | None = None,
         utterance_id: int = 0,
+        playback_overlap: bool = False,
     ) -> _VoiceEvent:
         end = monotonic() if ended_at is None else ended_at
         waveform = np.asarray(segment, dtype=np.float32).reshape(-1)
@@ -614,7 +664,7 @@ class AudioVisualSessionRunner:
         )
         if overlap.detected:
             if self.separator is None:
-                return _VoiceEvent((), start, end, overlap, utterance_id)
+                return _VoiceEvent((), start, end, overlap, utterance_id, playback_overlap)
             separated = self.separator.separate(waveform, self.segmenter.sample_rate)
             sources = tuple(
                 source
@@ -626,14 +676,14 @@ class AudioVisualSessionRunner:
                 separated.sample_rate,
                 observed_at=end,
             )
-            return _VoiceEvent(observations, start, end, overlap, utterance_id)
+            return _VoiceEvent(observations, start, end, overlap, utterance_id, playback_overlap)
         observation = self._observe_source(
             waveform,
             self.segmenter.sample_rate,
             observed_at=end,
-            allow_persistent_update=True,
+            allow_persistent_update=not playback_overlap,
         )
-        return _VoiceEvent((observation,), start, end, overlap, utterance_id)
+        return _VoiceEvent((observation,), start, end, overlap, utterance_id, playback_overlap)
 
     def _observe_separated_sources(
         self,
@@ -689,11 +739,13 @@ class AudioVisualSessionRunner:
     def _transcribe_source(
         self, waveform: np.ndarray, sample_rate: int
     ) -> Transcript | None:
-        return (
-            self.transcriber.transcribe_samples(waveform, sample_rate)
-            if self.transcriber is not None
-            else None
-        )
+        if self.transcriber is None:
+            return None
+        transcript = self.transcriber.transcribe_samples(waveform, sample_rate)
+        text = _NON_SPEECH_MARKERS.sub(" ", transcript.text).strip()
+        if not any(character.isalnum() for character in text):
+            return None
+        return transcript if text == transcript.text else replace(transcript, text=" ".join(text.split()))
 
     def _resolve_speaker(
         self,

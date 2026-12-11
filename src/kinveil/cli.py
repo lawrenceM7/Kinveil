@@ -506,7 +506,7 @@ def main(argv: list[str] | None = None) -> int:
                     return
                 stream = speech_streams.get(id(turn))
                 if stream is None:
-                    stream = speech_output.open_stream()
+                    stream = speech_output.open_stream(replace=False)
                     speech_streams[id(turn)] = stream
                 stream.feed(delta)
 
@@ -543,11 +543,11 @@ def main(argv: list[str] | None = None) -> int:
                 chat_runner.submit(turn)
 
         def on_user_speech_start() -> None:
+            if chat_runner is not None:
+                chat_runner.interrupt()
             if speech_output is not None:
                 speech_output.interrupt()
             speech_streams.clear()
-            if chat_runner is not None:
-                chat_runner.interrupt()
 
         def on_streaming_transcript(update: StreamingTranscriptUpdate) -> None:
             if debug and update.phase is not TranscriptPhase.FINAL:
@@ -911,7 +911,7 @@ def _handle_chat_response(
 ) -> None:
     _print_chat_response(turn, text)
     if text and not text.startswith("[chat error]") and speech_output is not None:
-        speech_output.speak(text)
+        speech_output.speak(text, replace=False)
 
 
 def _person_json(person: Person, pose_counts: dict[str, int] | None = None) -> dict[str, object]:

@@ -216,7 +216,7 @@ class SpeechOutputManager:
         self._playing_generation: int | None = None
         self._last_playback_at = float("-inf")
         self._recent_spoken: deque[tuple[float, str]] = deque(maxlen=12)
-        self._open_stream_generation: int | None = None
+        self._open_streams = 0
         self._pending_jobs = 0
         self._synthesis_worker = threading.Thread(
             target=self._synthesize,
@@ -253,12 +253,8 @@ class SpeechOutputManager:
     def echo_suppression_active(self) -> bool:
         with self._lock:
             return (
-                self._open_stream_generation == self._generation
-                or self._pending_jobs > 0
-                or (
-                    monotonic() - self._last_playback_at
-                    <= self.echo_grace_seconds
-                )
+                self._playing_generation is not None
+                or monotonic() - self._last_playback_at <= self.echo_grace_seconds
             )
 
     def is_likely_echo(self, text: str) -> bool:
@@ -277,26 +273,27 @@ class SpeechOutputManager:
                 return True
         return False
 
-    def speak(self, text: str, *, voice: str | None = None) -> int | None:
+    def speak(self, text: str, *, voice: str | None = None, replace: bool = True) -> int | None:
         content = text.strip()
         if not content:
             return None
-        stream = self.open_stream(voice=voice)
+        stream = self.open_stream(voice=voice, replace=replace)
         generation = stream._generation
         stream.feed(content)
         stream.close()
         return generation
 
-    def open_stream(self, *, voice: str | None = None) -> SpeechOutputStream:
+    def open_stream(
+        self, *, voice: str | None = None, replace: bool = True
+    ) -> SpeechOutputStream:
+        """Use replace=False to append the next serial chat reply to the playback queue."""
         with self._lock:
             if self._closed:
                 raise RuntimeError("speech output is closed")
-            self._generation += 1
+            if replace:
+                self._interrupt_locked()
             generation = self._generation
-            self._pending_jobs = 0
-            self._open_stream_generation = generation
-            self._stop_playback.set()
-            self._stop_playback = threading.Event()
+            self._open_streams += 1
             self._interrupted = False
         return SpeechOutputStream(self, generation, voice)
 
@@ -311,8 +308,8 @@ class SpeechOutputManager:
 
     def _finish_stream(self, generation: int) -> None:
         with self._idle:
-            if self._open_stream_generation == generation:
-                self._open_stream_generation = None
+            if generation == self._generation:
+                self._open_streams -= 1
                 self._idle.notify_all()
 
     def wait_until_idle(self) -> None:
@@ -320,7 +317,7 @@ class SpeechOutputManager:
         with self._idle:
             self._idle.wait_for(
                 lambda: self._closed
-                or (self._open_stream_generation is None and self._pending_jobs == 0)
+                or (self._open_streams == 0 and self._pending_jobs == 0)
             )
 
     def interrupt(self) -> bool:
@@ -328,11 +325,12 @@ class SpeechOutputManager:
             return self._interrupt_locked()
 
     def _interrupt_locked(self) -> bool:
-        was_active = self._pending_jobs > 0
+        was_active = self._open_streams > 0 or self._pending_jobs > 0
         self._generation += 1
-        self._open_stream_generation = None
+        self._open_streams = 0
         self._pending_jobs = 0
         self._stop_playback.set()
+        self._stop_playback = threading.Event()
         self._interrupted |= was_active
         self._idle.notify_all()
         return was_active

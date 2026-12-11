@@ -17,6 +17,8 @@ class SpeechSegment:
     samples: np.ndarray
     start_sample: int
     end_sample: int
+    speech_start_sample: int | None = None
+    speech_end_sample: int | None = None
 
 
 class VoiceSegmenter(Protocol):
@@ -94,7 +96,13 @@ class AdaptivePauseSegmenter:
         samples = self._history_slice(first.start_sample, second.end_sample)
         if samples is None:
             samples = np.concatenate((first.samples, second.samples))
-        return SpeechSegment(samples, first.start_sample, second.end_sample)
+        return SpeechSegment(
+            samples,
+            first.start_sample,
+            second.end_sample,
+            speech_start_sample=first.speech_start_sample,
+            speech_end_sample=second.speech_end_sample,
+        )
 
     def _append_history(self, waveform: np.ndarray) -> None:
         if waveform.size:
@@ -157,10 +165,11 @@ class SherpaVadSegmenter:
         while not self._vad.empty():
             front = self._vad.front
             captured = np.asarray(front.samples, dtype=np.float32).copy()
-            start_sample = int(front.start)
-            end_sample = start_sample + captured.size
-            padded_start = max(0, start_sample - self.pre_roll_samples)
-            padded_end = min(self._accepted_samples, end_sample + self.post_roll_samples)
+            speech_start = int(front.start)
+            speech_end = speech_start + captured.size
+            start_sample, end_sample = speech_start, speech_end
+            padded_start = max(0, speech_start - self.pre_roll_samples)
+            padded_end = min(self._accepted_samples, speech_end + self.post_roll_samples)
             padded = self._history_slice(padded_start, padded_end)
             if padded is not None:
                 captured = padded
@@ -171,6 +180,8 @@ class SherpaVadSegmenter:
                     captured,
                     start_sample,
                     end_sample,
+                    speech_start_sample=speech_start,
+                    speech_end_sample=speech_end,
                 )
             )
             self._vad.pop()

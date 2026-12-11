@@ -1,3 +1,5 @@
+import pytest
+
 from kinveil.audio import Transcript
 from kinveil.audio.voice import (
     ActiveSpeakerResult,
@@ -46,6 +48,27 @@ def test_incomplete_phrase_waits_longer_for_continuation():
 
     assert turn.text == "我想让你帮我查一下天气"
     assert turn.segment_count == 2
+
+
+@pytest.mark.parametrize("text", ["Okay, so I'm gonna...", "We went to Luxor and"])
+def test_open_english_phrase_gets_a_longer_but_bounded_pause(text):
+    turns = UserTurnStateMachine()
+    turns.ingest(result(), Transcript(text, "en"), started_at=1.0, ended_at=2.0)
+
+    assert turns.poll(3.2) == ()
+    (turn,) = turns.poll(3.36)
+    assert turn.text == text
+
+
+def test_complete_english_question_does_not_wait_for_unrelated_later_audio():
+    turns = UserTurnStateMachine()
+    turns.ingest(
+        result(), Transcript("Do you know me?", "en"), started_at=1.0, ended_at=2.0
+    )
+
+    assert turns.poll(2.64) == ()
+    (turn,) = turns.poll(3.1, pending_segment_started_at=3.0)
+    assert turn.text == "Do you know me?"
 
 
 def test_active_speech_prevents_early_finalization():

@@ -62,11 +62,12 @@ LLM response text
   -> speaker playback
 ```
 
-Playback runs outside microphone capture and signals an `assistant-is-speaking`
-state. VAD remains active during playback, but assistant audio segments are not
-sent to voice identity or ASR. Synchronized visible mouth motion confirms a real
-user interruption, stops playback, invalidates the old reply, and restores
-normal audio processing. New replies supersede any queued older reply.
+Playback runs outside microphone capture. During playback and its echo tail,
+Kinveil requires visible mouth motion from the current speech interval before
+forwarding audio to speaker recognition or ASR. This gate also runs with AEC3
+enabled. Audio-only speakers can still take turns outside the playback window.
+A confirmed interruption stops playback and clears queued replies. When
+multiple replies are ready for playback, Kinveil plays them in chat order.
 
 ## Primary runtime command
 
@@ -78,6 +79,12 @@ English Zipformer. Those models can emit rolling `partial` or `stable`
 hypotheses approximately every 800 ms. `kinveil start --debug` prints
 those hypotheses and the attributed `final` turn. Debug transcription remains
 local and is not persisted; only `final` text is eligible for chat and memory processing.
+The turn manager measures from the last speech detected by VAD and waits about
+650 ms past a complete phrase or about 1.35 s
+when the text suggests another phrase is coming. If audio captured within the
+continuation window is still being transcribed, Kinveil waits for its result
+before deciding whether to submit a turn. Adjacent segments from the same
+speaker can become one LLM request.
 
 The rolling buffer includes about 300 ms of pre-roll and keeps at most six
 seconds for ordinary ASR. Overlapped-speech previews cap SepFormer input at the
@@ -85,8 +92,6 @@ newest three seconds. Preview work uses a one-item latest-value queue, so a slow
 inference is followed by the newest window rather than an accumulated backlog.
 Use `--no-streaming-preview` to retain final-only recognition.
 
-The live Silero VAD accepts speech activity from 250 ms upward so ordinary short
-phrases are still passed to the recognizer, and keeps pauses shorter than 800 ms inside
-one utterance to reduce truncated sentences. This only controls audio
-segmentation; it does not relax face, lip-motion, or voice-identity agreement
-rules.
+In the combined session, Silero VAD accepts speech activity from 250 ms upward
+and can close an audio segment after about 450 ms of silence. The separate turn
+manager groups these segments after speaker attribution.

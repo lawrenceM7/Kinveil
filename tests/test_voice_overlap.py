@@ -161,6 +161,12 @@ def test_offscreen_voice_becomes_an_attributed_audio_only_speaker():
     assert result.label == "Speaker C"
     assert result.face_track_id is None
     assert result.subject_ref == "speaker:voice-7"
+    assert not runner._resolve_speaker(
+        voice,
+        segment_started_at=1.0,
+        segment_ended_at=2.0,
+        allow_audio_only=False,
+    ).accepted
 
 
 def test_debug_transcript_callback_receives_resolved_speaker_and_text():
@@ -249,13 +255,40 @@ def test_audio_queue_preserves_vad_sample_timestamps():
         segmenter=Segmenter(),
         overlap_detector=AlwaysOverlap(),
     )
-    segment = SpeechSegment(np.ones(8_000, dtype=np.float32), 16_000, 24_000)
+    segment = SpeechSegment(
+        np.ones(16_000, dtype=np.float32), 11_200, 27_200,
+        speech_start_sample=16_000, speech_end_sample=24_000,
+    )
 
     runner._queue_segment(segment, stream_started_at=10.0)
 
     queued = runner._segments.get_nowait()
     assert queued.started_at == 11.0
     assert queued.ended_at == 11.5
+    assert queued.samples.size == 16_000
+
+
+def test_queued_continuation_blocks_final_turn_until_its_transcript_is_applied():
+    runner = AudioVisualSessionRunner(
+        presence=object(), voice=object(), segmenter=Segmenter(), overlap_detector=AlwaysOverlap()
+    )
+    speaker = ActiveSpeakerResult("person-1", "Alice", True, "matched", "face-1", "voice-1", 0.07)
+    runner._ingest_turn_segments(
+        ((speaker, Transcript("You just correct my spoken.", "en")),), 1.0, 2.0
+    )
+    segment = SpeechSegment(np.ones(16_000, dtype=np.float32), 0, 16_000)
+    runner._queue_segment(segment, stream_started_at=3.2)
+    queued = runner._segments.get_nowait()
+
+    # The segment is out of the capture queue and the mic is silent during decoding.
+    assert runner._poll_turns(5.0) == ()
+    assert runner._ingest_turn_segments(
+        ((speaker, Transcript("skill.", "en")),), queued.started_at, queued.ended_at
+    ) == ()
+    (turn,) = runner._poll_turns(5.0, consumed_segment_started_at=queued.started_at)
+    assert turn.segment_count == 2
+    assert turn.text == "You just correct my spoken skill."
+    assert runner._poll_turns(5.1) == ()
 
 
 def test_generic_face_voice_agreement_auto_enrolls_after_three_observations():
