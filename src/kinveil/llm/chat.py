@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from threading import Lock, RLock
 from typing import TYPE_CHECKING, Callable, Sequence
 
-from .base import ChatMessage, LanguageModel
+from .base import ChatMessage, LanguageModel, normalize_unicode
 from .context import BoundedContextBuilder
 
 if TYPE_CHECKING:
@@ -55,6 +56,7 @@ class ChatSession:
         turn: UserTurn,
         on_delta: Callable[[str], None] | None = None,
     ) -> str:
+        user_message = ChatMessage("user", turn.text)
         confirmed = turn.person_id is not None and turn.identity_status == "confirmed"
         session_key = (
             self.session_key(turn)
@@ -67,7 +69,7 @@ class ChatSession:
         )
         memory_context = None
         if confirmed:
-            recalled = self.memories.context_for(turn.person_id, turn.text)
+            recalled = self.memories.context_for(turn.person_id, user_message.content)
             memory_context = recalled.text or None
         with self._lock:
             history = tuple(self._history[session_key]) if session_key is not None else ()
@@ -90,7 +92,7 @@ class ChatSession:
         bounded = self.context.build(
             system_messages=tuple(system_messages),
             history=history,
-            current_user=ChatMessage("user", turn.text),
+            current_user=user_message,
             memory_context=memory_context,
             tools=tool_definitions,
         )
@@ -102,7 +104,7 @@ class ChatSession:
             response = None
         elif on_delta is not None and callable(stream):
             parts: list[str] = []
-            for delta in stream(bounded.request):
+            for delta in _unicode_deltas(stream(bounded.request)):
                 parts.append(delta)
                 on_delta(delta)
             response_text = "".join(parts).strip()
@@ -116,7 +118,7 @@ class ChatSession:
             with self._lock:
                 conversation = self._history[session_key]
                 conversation.extend(
-                    (ChatMessage("user", turn.text), ChatMessage("assistant", response_text))
+                    (user_message, ChatMessage("assistant", response_text))
                 )
                 del conversation[:-self.maximum_history_messages]
         return response_text
@@ -171,6 +173,20 @@ class ChatSession:
         if not isinstance(arguments, dict):
             raise ValueError("tool arguments must be an object")
         return str(raw_call.get("id") or "tool-call"), str(function["name"]), arguments
+
+
+def _unicode_deltas(fragments: Iterable[str]) -> Iterator[str]:
+    """Allow a surrogate pair to span two streaming fragments."""
+    pending_high_surrogate = ""
+    for fragment in fragments:
+        text = pending_high_surrogate + fragment
+        pending_high_surrogate = ""
+        if text and "\ud800" <= text[-1] <= "\udbff":
+            text, pending_high_surrogate = text[:-1], text[-1]
+        if text:
+            yield normalize_unicode(text)
+    if pending_high_surrogate:
+        yield normalize_unicode(pending_high_surrogate)
 
 
 class BackgroundChatRunner:

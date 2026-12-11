@@ -6,7 +6,7 @@ import urllib.request
 from collections.abc import Iterator
 from typing import Any
 
-from .base import LLMRequest, LLMResponse
+from .base import LLMRequest, LLMResponse, normalize_unicode
 from .config import ChatModelConfig
 
 
@@ -103,9 +103,10 @@ class OpenAICompatibleLanguageModel:
         return payload
 
     def _request(self, payload: dict[str, Any], *, accept: str) -> urllib.request.Request:
+        body = normalize_unicode(json.dumps(payload, ensure_ascii=False)).encode("utf-8")
         return urllib.request.Request(
             _chat_completions_url(self.config.base_url),
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            data=body,
             headers={
                 "Authorization": f"Bearer {self._api_key}",
                 "Content-Type": "application/json",

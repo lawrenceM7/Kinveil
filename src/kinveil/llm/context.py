@@ -4,7 +4,7 @@ import json
 from dataclasses import dataclass
 from typing import Protocol, Sequence
 
-from .base import ChatMessage, LLMRequest
+from .base import ChatMessage, LLMRequest, normalize_unicode
 
 
 class TokenCounter(Protocol):
@@ -15,7 +15,7 @@ class ConservativeTokenCounter:
     """Safe provider-neutral fallback; exact model tokenizers can replace it."""
 
     def count(self, text: str) -> int:
-        return max(1, len(text.encode("utf-8")))
+        return max(1, len(normalize_unicode(text).encode("utf-8")))
 
 
 class ContextOverflowError(ValueError):
@@ -90,7 +90,7 @@ class BoundedContextBuilder:
         if memory_context:
             memory_message = ChatMessage("system", memory_context)
             memory_cost = self._message_cost(memory_message)
-            if self.token_counter.count(memory_context) > self.limits.maximum_memory_tokens:
+            if self.token_counter.count(memory_message.content) > self.limits.maximum_memory_tokens:
                 raise ContextOverflowError("memory context exceeds its dedicated budget")
             if mandatory_cost + memory_cost > self.limits.maximum_input_tokens:
                 memory_message = None

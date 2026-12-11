@@ -282,7 +282,7 @@ def test_debug_text_input_streams_replies_into_playback_without_sensing(
 ):
     tts = _RecordingTTS()
     player = _RecordingPlayer()
-    spoken = ["It costs 2.5 dollars.", "I can say more", "I remember."]
+    spoken = ["It costs 2.5 dollars.", "I can say more 🙂", "I remember."]
     requests = []
 
     class ChatEndpoint:
@@ -294,7 +294,8 @@ def test_debug_text_input_streams_replies_into_playback_without_sensing(
                 assert not player.items
                 yield "5 dollars. "
                 _wait_for(lambda: player.items == spoken[:1])
-                yield spoken[1]
+                yield "I can say more \ud83d"
+                yield "\ude42"
             else:
                 yield spoken[2]
 
@@ -303,7 +304,7 @@ def test_debug_text_input_streams_replies_into_playback_without_sensing(
             return "请说两句"
         if len(requests) == 1:
             assert player.items == spoken[:2]
-            return "刚才我说什么"
+            return "刚才我说什么\udce2\udc80？"
         assert player.items == spoken
         raise EOFError
 
@@ -331,7 +332,7 @@ def test_debug_text_input_streams_replies_into_playback_without_sensing(
         "start", "--debug", "--text-input", "--tts-model-dir", str(tmp_path),
     ]) == 0
     assert [message.content for message in requests[1].messages if message.role != "system"] == [
-        "请说两句", "It costs 2.5 dollars. I can say more", "刚才我说什么",
+        "请说两句", "It costs 2.5 dollars. I can say more 🙂", "刚才我说什么\ufffd\ufffd？",
     ]
     assert not requests[1].tools
     assert tts.texts == spoken

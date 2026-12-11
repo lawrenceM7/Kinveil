@@ -54,6 +54,22 @@ def test_context_builder_rejects_oversized_mandatory_content() -> None:
         )
 
 
+def test_context_builder_keeps_valid_unicode_and_repairs_incomplete_terminal_bytes() -> None:
+    pasted = b"Solo\xe2\x80?".decode("utf-8", errors="surrogateescape")
+    builder = BoundedContextBuilder()
+
+    result = builder.build(
+        system_messages=(),
+        history=(ChatMessage("assistant", "Try ‘study on my own’. \ud83d\ude42"),),
+        current_user=ChatMessage("user", f"{pasted} 独自学习？"),
+    )
+
+    assert [message.content for message in result.request.messages] == [
+        "Try ‘study on my own’. 🙂",
+        "Solo\ufffd\ufffd? 独自学习？",
+    ]
+
+
 def test_context_builder_rejects_memory_above_its_own_slice() -> None:
     builder = BoundedContextBuilder(
         ContextLimits(
